@@ -129,8 +129,10 @@ is created. `run_once` begins, before anything in slice 1:
    clock is at or after the next prune time, prune:
    1. `fault("prune.before")` (no transaction open);
    2. on a new connection from `store._connect()`: `BEGIN IMMEDIATE`, read
-      the clock (`now`), `prune_positions(con, now)`,
-      `fault("prune.inside")`, `COMMIT`;
+      the clock (`now`), `prune_positions(con, now)` (looked up as a module
+      global at call time, so tests can patch
+      `federated_cms.robot.prune_positions`), `fault("prune.inside")`,
+      `COMMIT`;
    3. set the next prune time to `now + PRUNE_INTERVAL`;
    4. `fault("prune.after")`;
    5. when at least one row was deleted, log `event=prune`.
@@ -140,7 +142,7 @@ is created. `run_once` begins, before anything in slice 1:
 So a new `Robot` prunes on its first call, and a long-running one prunes
 at most once an hour by its clock. `sqlite3.Error` is raised as
 `StoreUnavailable`. A crash inside the prune transaction rolls it back and
-leaves the next prune time unset, so the next call prunes again.
+leaves the next prune time as it was, so the next call prunes again.
 
 | New fault point | When |
 | --- | --- |

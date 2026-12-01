@@ -208,7 +208,7 @@ class HookTests(unittest.TestCase):
         names = {row["name"] for row in self.env.query("SELECT name FROM sqlite_master WHERE type='table'")}
         for table in ("robot_meta", "robot_inbox", "robot_items", "robot_replies", "robot_counters"):
             self.assertIn(table, names)
-        for table in ("robot_menus", "robot_notices", "robot_positions", "fetch_cache", "fetch_tasks"):
+        for table in ("robot_menus", "robot_notices", "fetch_cache", "fetch_tasks"):  # robot_positions: slice 2
             self.assertNotIn(table, names)
         columns = {row["name"] for row in self.env.query("PRAGMA table_info(robot_items)")}
         self.assertIn("attempts", columns)
@@ -1003,16 +1003,20 @@ class LoopRuleTests(unittest.TestCase):
         self.assert_ignored("ORD2", "auto_submitted", "N0BAD")
 
     def test_unsupported_addresses(self):
-        self.env.deliver(message("UNS1", "DATE: 2026/11/25 04:00", to=("QTH",)))
+        # QTH mail is covered by tests/test_robot_qth.py (slice 2).
+        with self.env.db() as con:
+            con.execute("INSERT INTO robot_meta (name, value) VALUES ('service_address', 'OLDADDR')")
+        self.env.deliver(native("UNS1", "HELP", to=("OLDADDR",)))  # queued under an earlier service address
         self.env.deliver(message("UNS2", "1", to=("SERVICE",), subject="Re: FCMS - X [K7QX]"))
-        self.env.deliver(message("UNS3", "LIST", to=("QTH", "INQUIRY")))
-        self.env.deliver(native("UNS4", "HELP", to=("QTH", "FCMS")))
-        self.env.run()
+        self.assertEqual(self.env.inbox("UNS1")["addresses"], "OLDADDR")
+        self.env.run()  # the robot answers FCMS
         self.assert_ignored("UNS1", "unsupported")
         self.assertIsNone(self.env.inbox("UNS2"))  # SERVICE is not a robot address
+        self.env.deliver(native("UNS3", "HELP", to=("OLDADDR", "FCMS")))
+        self.assertEqual(self.env.inbox("UNS3")["addresses"], "FCMS")
+        self.env.run()
         self.assertEqual(self.env.inbox("UNS3")["state"], "done")
-        self.assertEqual(self.env.inbox("UNS4")["state"], "done")
-        self.assertEqual([subject_of(raw) for _, raw in self.env.outbox()], ["INQUIRY: LIST", "FCMS - HELP"])
+        self.assertEqual([subject_of(raw) for _, raw in self.env.outbox()], ["FCMS - HELP"])
 
     def counter(self, name="from_mismatch"):
         rows = self.env.query("SELECT value FROM robot_counters WHERE day='2026-11-25' AND name=?", (name,))
