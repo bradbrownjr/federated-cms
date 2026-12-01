@@ -47,6 +47,7 @@ Milestone exit gates remain open until demonstrated. Checked items denote comple
 - [ ] NomadNet/RNS: equivalent requests through existing page interfaces.
 - [ ] Share service definitions for weather, RSS, Gopher, text web and bulletins.
 - [ ] Reuse caches with explicit freshness and provenance.
+- [ ] Open station-status API: a published way for any station software (LinBPQ/BPQ32, JNOS and other packet implementations) to register a station and keep its status current (location, frequencies and modes, services offered, last heard), so a station list does not depend on which program a station runs. Suggested by a packet sysop; station discovery between nodes is in [issue #31](https://github.com/bradbrownjr/federated-cms/issues/31).
 **Exit:** identical request works through both client environments.
 
 ## M4 — Federated messaging and Internet mail
