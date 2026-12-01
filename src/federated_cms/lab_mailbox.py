@@ -11,11 +11,13 @@ No existing records are migrated or reclassified as authenticated mail.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import re
 import secrets
 import sqlite3
 import time
 
+from . import robot as _robot
 from .store import SQLiteStore, StoreUnavailable
 from .b2_message import message_mid
 
@@ -66,6 +68,7 @@ class LabMailboxService:
                     PRIMARY KEY(account, mid, direction)
                 );
                 """)
+                _robot.initialize_schema(con)
         except sqlite3.Error as exc:
             raise StoreUnavailable("lab mailbox unavailable") from exc
 
@@ -127,6 +130,13 @@ class LabMailboxService:
                 if row is None:
                     con.execute("INSERT INTO shared_lab_mailbox_messages(account,mid,direction,raw) VALUES(?,?,?,?)",
                                 (account, mid, direction, raw))
+                    if direction == "in":
+                        renewed_until = con.execute(
+                            "SELECT lease_until FROM shared_lab_mailbox_sessions WHERE token=?",
+                            (session._token,),
+                        ).fetchone()[0]
+                        received_at = datetime.fromtimestamp(renewed_until - _LEASE_SECONDS, timezone.utc)
+                        _robot.enqueue_inbound(con, account, mid, raw, received_at)
                 con.execute("COMMIT")
                 return row is None
         except sqlite3.Error as exc:
