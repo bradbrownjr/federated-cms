@@ -2,6 +2,10 @@
 
 **Status:** contract for implementation. Nothing here is implemented yet.
 
+Slice 2 ([INQUIRY-ROBOT-SLICE2.md](INQUIRY-ROBOT-SLICE2.md)) processes `QTH`
+mail and changes dispatch rules 5, 8, 9 and 10 and the start of `run_once`;
+where the two differ, slice 2 wins.
+
 This is the exact behaviour of slice 1 of the robot designed in
 `docs/INQUIRY-ROBOT.md` (PR #24, with the native service address of PR #33):
 the queue hook, the worker with leases, the reply builder, `HELP` at the

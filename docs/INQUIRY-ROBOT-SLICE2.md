@@ -212,7 +212,7 @@ WHERE robot_positions.received_at <= ?           -- the cutoff
 ```
 
   One changed row is outcome `stored`; none is outcome `older`.
-  (Python 3.11's SQLite supports row values, 3.15 and later.)
+  The row-value comparison needs SQLite 3.15 or later.
 
 So the stored row is the report with the latest `DATE`; between equal
 `DATE`s, the one received later; between those, the larger MID. The result

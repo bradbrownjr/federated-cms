@@ -1,3 +1,5 @@
+-- A database written by the slice 1 robot (main at ed097fb) with synthetic mail,
+-- dumped with sqlite3 iterdump. Used by tests/test_robot_qth.py (migration).
 BEGIN TRANSACTION;
 CREATE TABLE b2f_lab_messages (
                     account TEXT NOT NULL, mid TEXT NOT NULL, raw BLOB NOT NULL,
