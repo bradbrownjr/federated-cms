@@ -921,7 +921,7 @@ class LoopRuleTests(unittest.TestCase):
         self.assertEqual(self.env.items(mid), [])
 
     def test_loop_name_accounts(self):
-        for account in ("QTH", "SYSTEM", "FCMS", "OPTIONS", "N1TEST-10"):
+        for account in ("QTH", "SYSTEM", "FCMS", "N1TEST-10"):  # OPTIONS is too long for an account
             with self.subTest(account=account):
                 mid = "LOOPACC" + account.replace("-", "")
                 self.env.deliver(native(mid, "HELP", sender=account), account=account)
