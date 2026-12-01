@@ -252,9 +252,9 @@ class Robot:
                     (ts, *key),
                 )
                 con.execute('COMMIT')
+                suffix = f" item={row['id']}" if item else ''
                 log.warning(
-                    'event=attempts account=%s mid=%s%s', row['account'], row['mid'], f" item={
-                        row['id']}" if item else ''
+                    'event=attempts account=%s mid=%s%s', row['account'], row['mid'], suffix
                 )
                 return (None, None)
             con.execute(
@@ -308,8 +308,8 @@ class Robot:
                 (row['id'], token, now),
             ).fetchone()
         if not result:
-            log.info('event=stale account=%s mid=%s%s', row['account'], row['mid'], f" item={
-                    row['id']}" if table == 'robot_items' else '')
+            suffix = f" item={row['id']}" if table == 'robot_items' else ''
+            log.info('event=stale account=%s mid=%s%s', row['account'], row['mid'], suffix)
         return bool(result)
 
     def _help(self):
@@ -330,8 +330,8 @@ class Robot:
 
     def _takes(self):
         """Handle takes."""
-        return f'INQUIRY takes catalog IDs, LIST and web addresses. Send commands to {
-        self.config.service_address}.'
+        address = self.config.service_address
+        return f'INQUIRY takes catalog IDs, LIST and web addresses. Send commands to {address}.'
 
     def _rejected(self, rejected, native):
         """Handle rejected."""
