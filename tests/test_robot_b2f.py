@@ -1,5 +1,5 @@
-"""End-to-end contract test: an INQUIRY request and its reply over the
-loopback B2F lab server (docs/INQUIRY-ROBOT-SLICE1.md). Offline; no network
+"""End-to-end contract test: a HELP request to the service address and its
+reply over the loopback B2F lab server (docs/INQUIRY-ROBOT-SLICE1.md). Offline; no network
 beyond 127.0.0.1. Do not change it to make an implementation pass.
 """
 from __future__ import annotations
@@ -17,7 +17,7 @@ from federated_cms.b2f_auth import login_response
 from federated_cms.robot import Robot
 from federated_cms.robot_config import load_config
 from tests.lab_mailbox_helpers import mailbox_call
-from tests.robot_helpers import BASIC, HELP_LINES, SALT, FakeClock, body_text, crlf, message
+from tests.robot_helpers import BASIC, HELP_LINES, SALT, FakeClock, body_text, crlf, native
 
 PASSWORD = "fixture-only"
 
@@ -68,7 +68,7 @@ class RobotOverB2FTests(unittest.TestCase):
             con = store._connect()
             with con:
                 con.execute("INSERT INTO robot_meta (name, value) VALUES ('mid_salt', ?)", (SALT,))
-            raw = message("REQ000000001", "HELP\r\n")
+            raw = native("REQ000000001", "HELP\r\n")
             data = lzhuf.compress(raw)
             proposal = f"FC EM REQ000000001 {len(raw)} {len(data)} 0".encode()
             checksum = f"F> {proposal_checksum([proposal]):02X}\r".encode()
@@ -111,8 +111,8 @@ class RobotOverB2FTests(unittest.TestCase):
 
             expected_body = crlf(body_text(*HELP_LINES))
             self.assertEqual(reply, (
-                b"Mid: B23RMN5PFUU7\r\nDate: 2026/11/25 04:33\r\nType: Private\r\nFrom: SERVICE\r\n"
-                b"To: N0CALL\r\nSubject: INQUIRY - HELP\r\nMbo: N1TEST-10\r\n"
+                b"Mid: B23RMN5PFUU7\r\nDate: 2026/11/25 04:33\r\nType: Private\r\nFrom: FCMS\r\n"
+                b"To: N0CALL\r\nSubject: FCMS - HELP\r\nMbo: N1TEST-10\r\n"
                 + f"Body: {len(expected_body)}\r\n\r\n".encode() + expected_body))
             check = store._connect()
             with check:
@@ -128,7 +128,7 @@ class RobotOverB2FTests(unittest.TestCase):
                 patch("federated_cms.robot.classify", side_effect=ValueError("cannot classify")):
             store = SQLiteStore(Path(directory) / "lab.sqlite")
             store.initialize()
-            raw = message("REQ000000002", "HELP\r\n")
+            raw = native("REQ000000002", "HELP\r\n")
             data = lzhuf.compress(raw)
             proposal = f"FC EM REQ000000002 {len(raw)} {len(data)} 0".encode()
             with LabServer(("127.0.0.1", 0), store, "N0CALL", PASSWORD) as server:

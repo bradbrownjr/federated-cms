@@ -17,7 +17,7 @@ from unittest.mock import patch
 from federated_cms.robot import main
 from federated_cms.robot_config import CatalogEntry, ConfigError, Limits, RobotConfig, load_config
 from tests.lab_mailbox_helpers import mailbox_call
-from tests.robot_helpers import BASIC, BASIC_DIR, message
+from tests.robot_helpers import BASIC, BASIC_DIR, native
 
 NODE_TOML = '[node]\nname = "N1TEST-10"\ncontact = "sysop@example.org"\n'
 CATALOG_TOML = '[catalog]\nfile = "catalog.tsv"\n'
@@ -67,7 +67,7 @@ class LoadTests(ConfigCase):
         self.assertEqual(config.config_dir, BASIC_DIR.resolve())
         self.assertEqual(config.node_name, "N1TEST-10")
         self.assertEqual(config.contact, "sysop@example.org")
-        self.assertEqual(config.reply_from, "SERVICE")
+        self.assertEqual(config.service_address, "FCMS")
         self.assertEqual((config.menu_expiry_days, config.max_wait_minutes, config.same_session_wait_seconds),
                          (7, 360, 2))
         self.assertIs(config.url_items, True)
@@ -92,7 +92,7 @@ class LoadTests(ConfigCase):
 
     def test_all_keys(self):
         config = load_config(self.write(
-            '[node]\nname = "N1TEST"\ncontact = "https://example.org/contact"\nreply_from = "SERVICE"\n'
+            '[node]\nname = "N1TEST"\ncontact = "https://example.org/contact"\nservice_address = "NODE-A1"\n'
             '[robot]\nmenu_expiry_days = 90\nmax_wait_minutes = 10080\nsame_session_wait_seconds = 0\n'
             'url_items = false\ndeny_networks = ["192.0.2.0/24", "2001:db8::/32"]\nblocked = ["N0BAD", "N0BAD-1"]\n'
             '[limits]\nitems_per_request = 1\nrequests_per_hour = 1\nmessages_per_day = 50\n'
@@ -101,6 +101,7 @@ class LoadTests(ConfigCase):
             '[limits.accounts.N0EOC]\nmessages_per_day = 300\nbytes_per_day = 3_000_000\n'
             '[limits.accounts."N0EOC-1"]\nitems_per_request = 32\n'))
         self.assertEqual(config.node_name, "N1TEST")
+        self.assertEqual(config.service_address, "NODE-A1")
         self.assertEqual((config.menu_expiry_days, config.max_wait_minutes, config.same_session_wait_seconds),
                          (90, 10080, 0))
         self.assertIs(config.url_items, False)
@@ -221,10 +222,16 @@ class RefusalTests(ConfigCase):
             ('[node]\nname = "N1TEST-10"\ncontact = "https://example.org/ x"\n', {"node.contact: invalid value"}),
             ('[node]\nname = "N1TEST-10"\ncontact = "a@' + "b" * 123 + '.org"\n', {"node.contact: invalid value"}),  # 129 characters
             ('[node]\nname = "N1TEST-10"\ncontact = 3\n', {"node.contact: must be a string"}),
-            ('[node]\nname = "N1TEST-10"\ncontact = "sysop@example.org"\nreply_from = "NOREPLY"\n',
-             {"node.reply_from: invalid value"}),
-            ('[node]\nname = "N1TEST-10"\ncontact = "sysop@example.org"\nreply_from = 1\n',
-             {"node.reply_from: must be a string"}),
+            ('[node]\nname = "N1TEST-10"\ncontact = "sysop@example.org"\nservice_address = 1\n',
+             {"node.service_address: must be a string"}),
+            ('[node]\nname = "N1TEST-10"\ncontact = "sysop@example.org"\nreply_from = "SERVICE"\n',
+             {"node.reply_from: unknown key"}),
+        ] + [
+            (f'[node]\nname = "N1TEST-10"\ncontact = "sysop@example.org"\nservice_address = "{value}"\n',
+             {"node.service_address: invalid value"})
+            for value in ("SERVICE", "INQUIRY", "QTH", "SYSTEM", "OPTIONS", "POSTMASTER", "MAILER-DAEMON",
+                          "fcms", "FC", "ABCDEFGHIJKLM", "N1TEST", "FCMS-", "FC-MS-1", "-FCMS", "FCMS@lab.example",
+                          "FCMS ", "")
         ]
         for toml, expected in cases:
             with self.subTest(toml=toml):
@@ -508,13 +515,13 @@ class CommandLineTests(ConfigCase):
         database = self.root / "lab.sqlite"
         store = SQLiteStore(database)
         CMSCore(store).lab_mailbox()
-        raw = message("CLI1", "HELP\r\n")
+        raw = native("CLI1", "HELP\r\n")
         mailbox_call(store, "N0CALL", "store_message", "CLI1", raw, "in")
         code, _, _ = self.call(["run", "--config", str(BASIC), "--database", str(database), "--once"])
         self.assertEqual(code, 0)
         pending = mailbox_call(store, "N0CALL", "pending")
         self.assertEqual(len(pending), 1)
-        self.assertIn(b"\r\nSubject: INQUIRY - HELP\r\n", pending[0][1])
+        self.assertIn(b"\r\nFrom: FCMS\r\nTo: N0CALL\r\nSubject: FCMS - HELP\r\n", pending[0][1])
 
 
 if __name__ == "__main__":

@@ -24,15 +24,26 @@ BASIC = BASIC_DIR / "robot.toml"
 NODE = "N1TEST-10"
 SALT = "testsalt"
 T0 = datetime(2026, 11, 25, 4, 33, 0, tzinfo=timezone.utc)
+ADDRESS = "FCMS"  # inquiry.DEFAULT_SERVICE_ADDRESS; the basic fixture does not set one
 
-HELP_LINES = [
-    "Send requests to INQUIRY with subject REQUEST, one per line.",
-    "",
-    "HELP         this list",
-    "HELP <verb>  about one service",
-    "LIST         the catalog of items on this node",
-    "<ID>         an item from the catalog",
-]
+
+def help_lines(address: str = ADDRESS) -> list[str]:
+    return [
+        f"Send commands to {address}, one per line.",
+        "",
+        "HELP         this list",
+        "HELP <verb>  about one service",
+        "",
+        "Send LIST, catalog IDs and web addresses to INQUIRY with subject REQUEST.",
+    ]
+
+
+def inquiry_takes(address: str = ADDRESS) -> str:
+    return f"INQUIRY takes catalog IDs, LIST and web addresses. Send commands to {address}."
+
+
+HELP_LINES = help_lines()
+INQUIRY_TAKES = inquiry_takes()
 
 CRASH_POINTS = (
     "claim_inbox.before", "claim_inbox.inside", "claim_inbox.after",
@@ -84,6 +95,11 @@ def message(mid: str, body: str | bytes, *, subject: str | None = "REQUEST",
     data = body if isinstance(body, bytes) else body.encode("utf-8")
     header = "\r\n".join(lines + [f"Body: {len(data)}"]) + "\r\n\r\n"
     return header.encode("latin-1") + data
+
+
+def native(mid: str, body: str | bytes, *, subject: str | None = "commands", to=(ADDRESS,), **kwargs) -> bytes:
+    """A message to the node's service address; its subject is not read."""
+    return message(mid, body, subject=subject, to=to, **kwargs)
 
 
 def parse_reply(raw: bytes) -> tuple[list[tuple[str, str]], str]:
