@@ -21,6 +21,20 @@ def message_mid(raw: bytes) -> str:
     return mid
 
 
+def message_headers(raw: bytes) -> tuple[tuple[str, bytes], ...]:
+    """Return validated, unfolded headers in their original order."""
+    _message_sections(raw)
+    headers: list[tuple[str, bytes]] = []
+    for line in raw.split(b"\r\n\r\n", 1)[0].split(b"\r\n"):
+        if line.startswith((b" ", b"\t")) and headers:
+            name, value = headers[-1]
+            headers[-1] = (name, value + b" " + line.strip())
+        else:
+            name, _, value = line.partition(b":")
+            headers.append((name.decode("ascii").lower(), value.strip()))
+    return tuple(headers)
+
+
 def message_attachments(raw: bytes) -> list[tuple[bytes, bytes]]:
     """Return the validated attachment names and exact bytes in header order."""
     _, content, sections = _message_sections(raw)

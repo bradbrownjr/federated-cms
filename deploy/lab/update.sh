@@ -9,6 +9,7 @@ set -euo pipefail
 main() {
     local home="${FCMS_HOME:-$HOME/.local/share/fcms-lab}"
     local repo="$home/federated-cms" kiss="$home/kissterm"
+    FCMS_HOME_DIR=$home
     # shellcheck disable=SC1091
     source "$home/lab.env"
     cd "$repo"
@@ -49,20 +50,28 @@ main() {
         return 1
     fi
     install_units "$repo"
-    systemctl --user restart fcms-b2f.service
+    systemctl --user restart fcms-b2f.service fcms-robot.service
     sleep 3
-    if ! systemctl --user is-active --quiet fcms-b2f.service; then
+    if ! all_active fcms-b2f.service fcms-robot.service; then
         log "server did not start on ${new:0:7}; back to ${old:0:7}"
         git checkout --quiet --detach "$old"
         install_kissterm "$kiss" || true
         install_units "$repo"
-        systemctl --user restart fcms-b2f.service
+        systemctl --user restart fcms-b2f.service fcms-robot.service
         return 1
     fi
-    log "updated ${old:0:7} -> ${new:0:7} and restarted fcms-b2f"
+    log "updated ${old:0:7} -> ${new:0:7}; restarted fcms-b2f and fcms-robot"
 }
 
 log() { echo "fcms-update: $*"; }
+
+# True when every named unit is active (is-active alone is true if any one is).
+all_active() {
+    local unit
+    for unit; do
+        systemctl --user is-active --quiet "$unit" || return 1
+    done
+}
 
 # passed, pending, failed or unknown, from the commit's GitHub check runs.
 ci_state() {
@@ -105,7 +114,8 @@ install_kissterm() {
 }
 
 check_imports() {
-    PYTHONPATH="$1/src:$2" python3 -c 'import federated_cms.b2f, federated_cms.kiss_lab'
+    PYTHONPATH="$1/src:$2" python3 -c 'import federated_cms.b2f, federated_cms.kiss_lab, federated_cms.robot' &&
+        PYTHONPATH="$1/src" python3 -m federated_cms.robot check --config "$FCMS_HOME_DIR/robot.toml" >/dev/null
 }
 
 # Copy the unit files when they differ from the installed ones.

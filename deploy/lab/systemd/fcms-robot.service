@@ -1,0 +1,14 @@
+[Unit]
+Description=Federated CMS lab robot (answers INQUIRY and the service address)
+After=fcms-b2f.service
+
+[Service]
+Type=simple
+Environment=PYTHONPATH=%h/.local/share/fcms-lab/federated-cms/src
+WorkingDirectory=%h/.local/share/fcms-lab
+ExecStart=/usr/bin/python3 -m federated_cms.robot run --config %h/.local/share/fcms-lab/robot.toml --database %h/.local/share/fcms-lab/fcms-b2f-lab.sqlite3
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

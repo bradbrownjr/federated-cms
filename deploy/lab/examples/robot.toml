@@ -1,0 +1,11 @@
+# Robot settings; install.sh copies this to ~/.local/share/fcms-lab/robot.toml.
+# Keys and rules: docs/INQUIRY-ROBOT-SLICE1.md, "Configuration".
+[node]
+name = "N0CALL-10"          # this node's callsign
+service_address = "FCMS"    # where users send native commands
+
+[robot]
+url_items = false           # web pages need the fetcher, which comes in a later slice
+
+[catalog]
+file = "catalog.tsv"
