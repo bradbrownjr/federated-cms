@@ -1,0 +1,4 @@
+This is a Federated CMS lab node.
+
+Send HELP to FCMS for the commands it understands.
+Send LIST to INQUIRY for the catalog.

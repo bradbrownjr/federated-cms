@@ -30,8 +30,16 @@ if [ ! -s "$home/lab-password.txt" ]; then
 fi
 chmod 600 "$home/lab.env" "$home/lab-password.txt"
 
+examples="$home/federated-cms/deploy/lab/examples"
+[ -f "$home/robot.toml" ] || cp "$examples/robot.toml" "$home/robot.toml"
+[ -f "$home/catalog.tsv" ] || cp "$examples/catalog.tsv" "$home/catalog.tsv"
+mkdir -p "$home/files"
+[ -f "$home/files/node-info.txt" ] || cp "$examples/files/node-info.txt" "$home/files/"
+PYTHONPATH="$home/federated-cms/src" python3 -m federated_cms.robot check --config "$home/robot.toml" ||
+    { echo "Fix $home/robot.toml, then run this again."; exit 1; }
+
 mkdir -p "$HOME/.config/systemd/user"
 cp "$home"/federated-cms/deploy/lab/systemd/* "$HOME/.config/systemd/user/"
 systemctl --user daemon-reload
-systemctl --user enable --now fcms-b2f.service fcms-update.timer
+systemctl --user enable --now fcms-b2f.service fcms-robot.service fcms-update.timer
 systemctl --user --no-pager status fcms-b2f.service | head -5
