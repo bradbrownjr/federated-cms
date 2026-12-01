@@ -3,10 +3,13 @@
 **Status:** contract for implementation. Nothing here is implemented yet.
 
 This is the exact behaviour of slice 1 of the robot designed in
-`docs/INQUIRY-ROBOT.md` (PR #24): the queue hook, the worker with leases,
-the reply builder, `HELP`, `LIST`, static catalog items, the
-rejected-lines reply, loop rules, per-account limits without notices, and
-the configuration with refusal to start. Where this file and
+`docs/INQUIRY-ROBOT.md` (PR #24, with the native service address of PR #33):
+the queue hook, the worker with leases, the reply builder, `HELP` at the
+service address, `LIST` and static catalog items at `INQUIRY`, the pointer
+reply for commands sent to `INQUIRY`, the rejected-lines replies, loop
+rules, per-account limits without notices, and the configuration with
+refusal to start. The two layers, native and compatibility, are described
+in [INTERACTIVE-SERVICES.md](INTERACTIVE-SERVICES.md#two-layers). Where this file and
 INQUIRY-ROBOT.md differ, this file wins for slice 1; each difference is
 listed under [Decisions](#decisions).
 
@@ -109,23 +112,29 @@ CREATE TABLE IF NOT EXISTS robot_counters (
 ```
 
 `robot_meta` rows: `mid_salt` (created by `Robot.__init__`, see
-[Reply MIDs](#reply-mids)). Tables for menus, positions, notices and the
+[Reply MIDs](#reply-mids)) and `service_address` (written by
+`Robot.__init__`, read by the hook). Tables for menus, positions, notices and the
 fetch cache are not created in slice 1.
 
 ## Hook: queueing accepted mail
 
 ```python
-ROBOT_ADDRESSES = frozenset({"INQUIRY", "QTH", "SERVICE"})
-def classify(raw: bytes) -> frozenset[str]: ...
-def robot_addresses(raw: bytes) -> frozenset[str]: ...
+def classify(raw: bytes, *, service_address: str) -> frozenset[str]: ...
+def robot_addresses(raw: bytes, *, service_address: str) -> frozenset[str]: ...
 def initialize_schema(con: sqlite3.Connection) -> None: ...
 def enqueue_inbound(con: sqlite3.Connection, account: str, mid: str, raw: bytes,
                     received_at: datetime) -> bool: ...
 ```
 
-**`classify(raw)`** reads the message headers (see
+**`classify(raw, *, service_address)`** first checks `service_address`
+with `inquiry.check_service_address` and lets its `TypeError` or
+`ValueError` out. It then reads the message headers (see
 [Reading a message](#reading-a-message)) and returns the members of
-`ROBOT_ADDRESSES` that are the local part of any `To:` or `Cc:` address.
+`{"INQUIRY", "QTH", service_address}` that are the local part of any
+`To:` address. `Cc:` does not count: a message with a robot address only
+in `Cc:` is not robot mail. `SERVICE` can never be a member, because
+`check_service_address` refuses it as a service address, so mail to
+`SERVICE` is not queued and gets no reply.
 A header value may hold several addresses separated by `,` or `;`. Each
 part has spaces and tabs removed from both ends; a part that is then empty
 or holds any character outside printable ASCII is skipped (so
@@ -135,13 +144,21 @@ skipped. `To: N0CALL INQUIRY` is one address with local part
 `N0CALL INQUIRY`. `classify` raises `B2MessageError` when `message_headers`
 does.
 
-**`robot_addresses(raw)`** is `classify(raw)`, except that it never raises:
-any exception, including for a `raw` that is not `bytes`, gives
+**`robot_addresses(raw, *, service_address)`** is `classify` with the
+same arguments, except that it never raises: any exception, including for
+a `raw` that is not `bytes` or an invalid `service_address`, gives
 `frozenset()`.
 
-**`enqueue_inbound(con, account, mid, raw, received_at)`** calls
-`classify(raw)`, looked up as a module global at call time so tests can
-patch `federated_cms.robot.classify`.
+**`enqueue_inbound(con, account, mid, raw, received_at)`** first reads the
+service address on the same connection:
+`SELECT value FROM robot_meta WHERE name = 'service_address'`. With no
+row, or a value that fails `check_service_address`, it uses
+`inquiry.DEFAULT_SERVICE_ADDRESS` (`FCMS`). It then calls
+`classify(raw, service_address=<that address>)`, looked up as a module
+global at call time so tests can patch `federated_cms.robot.classify`.
+Mail to a configured address other than `FCMS` is therefore queued only
+after a `Robot` with that configuration has been created once on the
+database.
 
 - `classify` raised any `Exception`: the message content cannot block its
   own storage. Insert, with `INSERT OR IGNORE`, a row with
@@ -156,7 +173,7 @@ INSERT OR IGNORE INTO robot_inbox (account, mid, addresses, received_at, state, 
 VALUES (?, ?, ?, ?, 'queued', 0, ?)
 ```
 
-  with `addresses` the sorted names joined by `,` (`INQUIRY,QTH`) and
+  with `addresses` the sorted names joined by `,` (`FCMS,INQUIRY`) and
   `next_attempt_at = received_at`, and return whether a row was inserted.
 
 It does not open, commit or roll back a transaction. Only exceptions from
@@ -194,14 +211,14 @@ value as ISO-8859-1 (never fails), with no further stripping. Lines are
 separated by `\r\n` only: a lone `\r`, `\n` or `\x85` is part of the
 value. When a header appears more than once, `Subject` and `From` use the
 first, as `email.message.Message.get` does; a later copy cannot override
-what the client's header block put first. `To`, `Cc` and `Auto-Submitted`
-use all copies. A missing `Subject` is `""`. A `From` value holding a
+what the client's header block put first. `To` and `Auto-Submitted` use
+all copies; `Cc` is not read. A missing `Subject` is `""`. A `From` value holding a
 character outside printable ASCII counts as unparsable.
 
 `federated_cms.menu_reply` reads headers with the `email` package, which
-parses display names (`To: Bob <SERVICE@x>` is `SERVICE` there, and no
-robot address here). Slice 4 must reconcile the two readers before
-`SERVICE` mail is processed.
+parses display names (`To: Bob <FCMS@x>` is `FCMS` there, and no robot
+address here). Slice 1 does not call `menu_reply`; slice 4 must reconcile
+the two readers before menu replies are processed.
 
 The body is the first `Body:` bytes after the blank line. It is decoded as
 strict UTF-8; if that fails, as strict `cp1252`; if that fails, the
@@ -222,7 +239,10 @@ class Robot:
 `__init__` creates the schema (through `initialize_schema`), then
 `INSERT OR IGNORE INTO robot_meta VALUES ('mid_salt', secrets.token_hex(16))`,
 then reads `mid_salt` back and keeps it for the life of the object. A salt
-already present is never replaced. Database errors raise `StoreUnavailable`.
+already present is never replaced. It then writes the configured service
+address for the hook:
+`INSERT INTO robot_meta (name, value) VALUES ('service_address', ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value`.
+Database errors raise `StoreUnavailable`.
 
 `run_once` does at most one unit of work and returns `True` when it
 claimed a row (whether or not its later commit succeeded), else `False`:
@@ -305,20 +325,21 @@ matching rule decides:
 | 2 | inbound MID is a `reply_mid` in `robot_replies` (any account) | `ignored`, `loop_mid` |
 | 3 | any `Auto-Submitted:` value other than `no` | `ignored`, `auto_submitted` |
 | 4 | account is in `robot.blocked` | `ignored`, `blocked` |
-| 5 | `INQUIRY` not in `addresses` | `ignored`, `unsupported` |
+| 5 | neither `INQUIRY` nor `node.service_address` is in `addresses` | `ignored`, `unsupported` |
 | 6 | more than `requests_per_hour` requests | `ignored`, `limited` |
 | 7 | at least `undelivered_max` undelivered `out` rows | `ignored`, `limited` |
-| 8 | message-level error, invalid limit reached | `ignored`, `invalid_limit` |
-| 9 | message-level error | `done`, `parse_error` (reply if it fits) |
-| 10 | otherwise | `done`, `NULL` (items, rejected-lines reply if it fits) |
+| 8 | a message-level error in either layer, invalid limit reached | `ignored`, `invalid_limit` |
+| 9 | a message-level error in either layer | `done`, `parse_error` (items of the other layer, message-level replies if they fit) |
+| 10 | otherwise | `done`, `NULL` (items, message-level replies if they fit) |
 
 Every result sets `finished_at=now` and clears the lease. `ignored`
 messages get no reply and create no items.
 
-- **Loop names:** `SERVICE`, `INQUIRY`, `QTH`, `SYSTEM`, `MAILER-DAEMON`,
-  `POSTMASTER` and `node.name`, compared exactly with the account and with
-  `address_local_part(From)` (so `N1TEST-10` matches the node
-  `N1TEST-10`; `N1TEST` does not).
+- **Loop names:** `inquiry.RESERVED_ADDRESSES` (`INQUIRY`, `QTH`,
+  `SERVICE`, `SYSTEM`, `OPTIONS`, `POSTMASTER`, `MAILER-DAEMON`),
+  `node.service_address` and `node.name`, compared exactly with the
+  account and with `address_local_part(From)` (so `N1TEST-10` matches the
+  node `N1TEST-10`; `N1TEST` does not).
 - **Auto-Submitted:** the value up to the first `;`, with spaces and tabs
   removed from both ends, compared
   case-insensitively with `no`. An empty value is not `no`.
@@ -333,31 +354,54 @@ messages get no reply and create no items.
   this row's. More than the account's `requests_per_hour` is rule 6.
 - **Undelivered:** count `shared_lab_mailbox_messages` rows with the
   account, `direction='out'`, `delivered=0`.
-- **Message-level error:** `parse_inquiry` raised `InquiryError`, or the
-  body could not be decoded (reason `invalid body`). The reason is the
-  exception's message: `invalid subject`, `empty request`,
-  `body too large`, `invalid body`.
+- **Layers.** `addresses` is split at `,`. The message is read once for
+  each layer it names, `INQUIRY` first, then the service address
+  (`node.service_address` as configured now; a row queued under an
+  earlier address is rule 5). `S` is
+  `frozenset(configured verbs) | {"HELP"}`. A body that cannot be decoded
+  is a message-level error `invalid body` in each layer present.
+- **`INQUIRY` layer:** `parse_inquiry(subject, body, services=S)`.
+  `InquiryError` is a message-level error; the reason is the exception's
+  message: `invalid subject`, `empty request`, `body too large`,
+  `invalid body`. Otherwise items of kind `service`, `HELP` included, are
+  not run and get no row: when there is at least one, the message gets the
+  pointer reply. The other items get rows. `rejected` lines get the
+  `INQUIRY` rejected-lines reply.
+- **Native layer** (the service address): `parse_commands(body,
+  services=S)`, which reads only the lines above Express's quoted-original
+  separator ([INQUIRY-ADAPTER.md](INQUIRY-ADAPTER.md#parse_commands)). The
+  subject is not read. `InquiryError` is a message-level error (`body too
+  large`, `invalid body`). A result with no items and no rejected lines is
+  read as the single item `InquiryItem(kind="service", value="HELP")`.
+  Items get rows; `rejected` lines get the native rejected-lines reply.
 - **Invalid limit:** count `robot_inbox` rows of the account with
   `reason='parse_error'` and `finished_at` today. At least
   `invalid_per_day` is rule 8.
-- **Items** (rule 10): `parse_inquiry(subject, body, services=frozenset(configured verbs) | {"HELP"})`.
-  Each item gets a row with `seq` 1, 2, ... in parser order, inserted with
-  `INSERT OR IGNORE`, `request_json = json.dumps(dataclasses.asdict(item), sort_keys=True)`,
+- **Items** (rules 9 and 10): each item gets a row with `seq` 1, 2, ...:
+  the `INQUIRY` layer's items in parser order, then the native layer's.
+  Rows are inserted with `INSERT OR IGNORE`,
+  `request_json = json.dumps(dataclasses.asdict(item), sort_keys=True)`,
   `deadline = created_at = now`, `state='ready'`; items with `seq` above
   the account's `items_per_request` are inserted with `state='limited'`.
-  `kind`: parser kinds `list` and `update_catalog` are `list`; service
-  `HELP` is `help`; `catalog` and `url` keep their names; any other
-  service verb is `command`.
-- **Message-level replies** (rules 9 and 10): the message error reply or,
-  when `rejected` is not empty, the rejected-lines reply. `seq` 0, part 1,
-  `item_id` NULL, kind `error`. It is deposited only if it fits (see
-  [Limits](#limits)); otherwise it is dropped and the row's result is
-  unchanged.
+  `kind`: parser kinds `list` and `update_catalog` are `list`; `catalog`
+  and `url` keep their names (all three come only from `INQUIRY`); a
+  native `HELP` is `help`; any other native verb is `command`.
+- **Message-level replies** (rules 9 and 10), `seq` 0, `item_id` NULL,
+  kind `error`, deposited in part order, each only if it fits (see
+  [Limits](#limits)); one that does not fit is dropped and the row's
+  result is unchanged:
+
+  | Part | Reply |
+  | --- | --- |
+  | 1 | `INQUIRY` message error, or `INQUIRY` rejected-lines reply |
+  | 2 | pointer reply for commands sent to `INQUIRY` |
+  | 3 | native message error, or native rejected-lines reply |
 
 ### Processing an item
 
 Call `fault("item.build")`, then build the reply from the table in
-[Replies](#replies). If `fault` or the builder raises an `Exception`, the
+[Replies](#replies). An item of kind `help` or `command` is native; the
+others are `INQUIRY` items. If `fault` or the builder raises an `Exception`, the
 item instead gets the internal error reply and ends `failed` with
 `error='internal_error'`; the exception's class name, not its message, is
 logged.
@@ -410,15 +454,16 @@ def reply_mid(salt: str, account: str, inbound_mid: str, seq: int, part: int) ->
 
 `base64.b32encode(hashlib.sha256(f"{salt}|{account}|{inbound_mid}|{seq}|{part}".encode("ascii")).digest()).decode("ascii")[:12]`.
 Twelve characters from `A-Z2-7`. Item replies use the item's `seq` and
-part 1. The message-level reply uses `seq` 0, part 1. (`seq` 0, part 0 is
-kept for the limit notice of a later slice.)
+part 1. Message-level replies use `seq` 0 and parts 1 to 3 (see
+[Dispatch](#dispatch)). (`seq` 0, part 0 is kept for the limit notice of
+a later slice.)
 
 ### Raw message
 
 ```python
 class ReplyError(ValueError): ...
-def build_reply(*, mid: str, account: str, node_name: str, subject: str,
-                body: str, now: datetime) -> bytes
+def build_reply(*, mid: str, account: str, node_name: str, service_address: str,
+                subject: str, body: str, now: datetime) -> bytes
 ```
 
 Returns, with every `\n` in `body` turned into `\r\n`:
@@ -427,7 +472,7 @@ Returns, with every `\n` in `body` turned into `\r\n`:
 Mid: <mid>\r\n
 Date: <now as %Y/%m/%d %H:%M, UTC>\r\n
 Type: Private\r\n
-From: SERVICE\r\n
+From: <service_address>\r\n
 To: <account>\r\n
 Subject: <subject>\r\n
 Mbo: <node_name>\r\n
@@ -436,9 +481,13 @@ Body: <byte count of the converted body>\r\n
 <converted body>
 ```
 
-Nothing follows the body. Raises `ReplyError` when: `mid` does not match
+Nothing follows the body. Every reply, `INQUIRY` replies included, comes
+from the service address, without a domain, so a user's Reply goes back to
+it ([INQUIRY-ROBOT.md](INQUIRY-ROBOT.md#7-reply-construction)). Raises
+`ReplyError` when: `mid` does not match
 `[A-Z0-9]{1,12}`; `account` or `node_name` does not match
-`[A-Z0-9]{1,6}(-[0-9]{1,2})?`; `subject` is longer than 80 characters or
+`[A-Z0-9]{1,6}(-[0-9]{1,2})?`; `service_address` fails
+`check_service_address` (either exception); `subject` is longer than 80 characters or
 has a character that is not printable ASCII; `body` has a character other
 than printable ASCII and `\n`, or contains `\r`; `now` is naive; or
 `b2_message.message_mid` rejects the result or returns another MID.
@@ -446,15 +495,21 @@ than printable ASCII and `\n`, or contains `\r`; `now` is naive; or
 ### Subjects
 
 ```python
-def make_subject(label: str, suffix: str = "") -> str
+def make_subject(prefix: str, label: str, suffix: str = "") -> str
 ```
 
-Each character of `label` that is not printable ASCII becomes `?`. The
-subject is `INQUIRY - <label>`, plus `: <suffix>` when `suffix` is not
-empty. When that is over 80 characters, `label` is cut to
-`80 - 10 - len(": " + suffix if suffix else "") - 3` characters and `...`
-is added, so the subject is exactly 80 characters; the suffix is never
-cut. The `LIST` reply subject is the fixed `INQUIRY: LIST`.
+`prefix` is `INQUIRY` for replies in the `INQUIRY` layer and the service
+address for native replies (written `<A>` below). Each character of
+`label` that is not printable ASCII becomes `?`; `prefix` and `suffix` are
+used as given. The subject is `<prefix> - <label>`, plus `: <suffix>` when
+`suffix` is not empty. When that is over 80 characters, `label` is cut to
+`80 - len(prefix) - 3 - len(": " + suffix if suffix else "") - 3`
+characters and `...` is added, so the subject is exactly 80 characters;
+the prefix and suffix are never cut. When that length would be below 1,
+`ValueError` is raised. The `LIST` reply subject is the fixed
+`INQUIRY: LIST`. Native subjects follow
+[INTERACTIVE-SERVICES.md](INTERACTIVE-SERVICES.md#replies): `FCMS - HELP`,
+`FCMS - lines not understood`, `FCMS - message: <reason>`.
 
 An item's label: `LIST` for `list`; the verb, plus a space and the
 arguments when there are any, for a service item (the choice is not
@@ -469,31 +524,46 @@ each line ending in `\n`:
 body = "\n".join(content_lines + ["", f"via {node_name}"]) + "\n"
 ```
 
-`HELP_LINES` (with configured services, one line `f"{verb:<13}{description}"`
-each, sorted by verb, after the `LIST` line; none exist in slice 1):
+`HELP_LINES`, with `<A>` the service address (configured services, one
+line `f"{verb:<13}{description}"` each, sorted by verb, go after the
+`HELP <verb>` line; none exist in slice 1):
 
 ```text
-Send requests to INQUIRY with subject REQUEST, one per line.
+Send commands to <A>, one per line.
 
 HELP         this list
 HELP <verb>  about one service
-LIST         the catalog of items on this node
-<ID>         an item from the catalog
+
+Send LIST, catalog IDs and web addresses to INQUIRY with subject REQUEST.
 ```
+
+`INQUIRY_TAKES` is the one line
+`INQUIRY takes catalog IDs, LIST and web addresses. Send commands to <A>.`
+
+Native replies:
 
 | Reply | Subject | `content_lines` | `robot_replies.kind` |
 | --- | --- | --- | --- |
-| `HELP` (no arguments; any choice ignored) | `INQUIRY - HELP` | `HELP_LINES` | `content` |
-| `HELP <a>`, `a` upper-cased is `HELP` | `make_subject("HELP " + a)` | `HELP lists the requests this node answers. HELP <verb> explains one.` | `content` |
-| `HELP <a>`, `a` upper-cased is `LIST` | `make_subject("HELP " + a)` | `LIST returns the catalog of items on this node. Send any ID from it to get that item.` | `content` |
-| `HELP <a>`, anything else | `make_subject("HELP " + a, "not found")` | `No service <a> on this node.`, `""`, `HELP_LINES` | `error` |
+| `HELP` (no arguments; any choice ignored), or an empty native request | `<A> - HELP` | `HELP_LINES` | `content` |
+| `HELP <a>`, `a` upper-cased is `HELP` | `make_subject(A, "HELP " + a)` | `HELP lists the commands this node answers. HELP <verb> explains one.` | `content` |
+| `HELP <a>`, `a` upper-cased is `LIST` | `make_subject(A, "HELP " + a)` | `LIST returns the catalog of items on this node. Send it to INQUIRY with subject REQUEST.` | `content` |
+| `HELP <a>`, anything else | `make_subject(A, "HELP " + a, "not found")` | `No service <a> on this node.`, `""`, `HELP_LINES` | `error` |
+| internal error | `make_subject(A, label, "error")` | `Could not process this item (ref <item id>).` | `error` |
+| message error | `make_subject(A, "message", reason)` | `Your message could not be read: <reason>.`, `""`, `HELP_LINES` | `error` |
+| rejected lines | `make_subject(A, "lines not understood")` | see below, ending `""`, `HELP_LINES` | `error` |
+
+`INQUIRY` replies:
+
+| Reply | Subject | `content_lines` | `robot_replies.kind` |
+| --- | --- | --- | --- |
 | `LIST` or `UPDATE_CAT` | `INQUIRY: LIST` | see below | `content` |
-| catalog ID found | `make_subject(ID)` | the item's text, split into lines | `content` |
-| catalog ID not found | `make_subject(ID, "not found")` | `No item <ID> on this node. Send LIST for the catalog.` | `error` |
-| URL | `make_subject(url, "not available")` | `This node does not fetch web pages.` | `error` |
-| internal error | `make_subject(label, "error")` | `Could not process this item (ref <item id>).` | `error` |
-| message error | `make_subject("REQUEST", reason)` | `Your request could not be read: <reason>.`, `""`, `HELP_LINES` | `error` |
-| rejected lines | `make_subject("REQUEST", "lines not understood")` | see below | `error` |
+| catalog ID found | `make_subject("INQUIRY", ID)` | the item's text, split into lines | `content` |
+| catalog ID not found | `make_subject("INQUIRY", ID, "not found")` | `No item <ID> on this node. Send LIST for the catalog.` | `error` |
+| URL | `make_subject("INQUIRY", url, "not available")` | `This node does not fetch web pages.` | `error` |
+| internal error | `make_subject("INQUIRY", label, "error")` | `Could not process this item (ref <item id>).` | `error` |
+| message error | `make_subject("INQUIRY", "REQUEST", reason)` | `Your request could not be read: <reason>.`, `""`, `Requests to INQUIRY need the subject REQUEST and one item per line.`, `INQUIRY_TAKES` | `error` |
+| rejected lines | `make_subject("INQUIRY", "REQUEST", "lines not understood")` | see below, ending `""`, `INQUIRY_TAKES` | `error` |
+| commands sent to `INQUIRY` | `make_subject("INQUIRY", "REQUEST", "send commands to " + A)` | see below | `error` |
 
 `<a>` is the item's `arguments` as parsed (case kept).
 
@@ -512,11 +582,34 @@ for which the content, with the lines `""` and
 `Items not shown: <n - k>.` appended, fits; a category
 heading appears only with at least one of its entries.
 
-**Rejected-lines content:** `These lines were not understood:`, then for
-each of the first 20 rejected lines `Line <line_number>: <text> (<reason>)`
-where every character of `text` that is not printable ASCII (tab included)
-becomes `?`; then, when there were more than 20,
-`...and <count - 20> more.`; then `""` and `HELP_LINES`.
+**Rejected-lines content**, the same in both layers:
+`These lines were not understood:`, then for each of the first 20 rejected
+lines `Line <line_number>: <text> (<reason>)` where every character of
+`text` that is not printable ASCII (tab included) becomes `?`; then, when
+there were more than 20, `...and <count - 20> more.`; then `""` and
+`INQUIRY_TAKES` (`INQUIRY`) or `HELP_LINES` (native). The reasons are the
+parsers' own: `invalid item` and the command rules from `parse_inquiry`;
+`unknown command`, `inquiry item` and `invalid characters` and the
+command rules from `parse_commands`.
+
+**Pointer content**, worded as in
+[INTERACTIVE-SERVICES.md](INTERACTIVE-SERVICES.md#compatibility-requests):
+
+```text
+These lines are <A> commands and were not run:
+
+<command>
+...
+
+Send them in a new message to <A>, one per line, with any subject.
+INQUIRY takes catalog IDs, LIST and web addresses.
+```
+
+One `<command>` line per `service` item of the `INQUIRY` request, in
+parser order: the verb, then a space and the arguments when there are
+any, then ` | ` and the choice when it is not `None` (`HELP x | 2`). Every
+character that is not printable ASCII becomes `?`. The parser caps a
+request at 32 items, so the list is bounded.
 
 **Static item text:** the file's text as loaded (see
 [Catalog](#catalog)), already ending in `\n`; its lines are the content.
@@ -553,7 +646,7 @@ class RobotConfig:
     config_dir: Path                   # the config file's directory, resolved
     node_name: str
     contact: str | None
-    reply_from: str                    # "SERVICE"
+    service_address: str               # default "FCMS"
     menu_expiry_days: int              # default 7
     max_wait_minutes: int              # default 360
     same_session_wait_seconds: int     # default 2
@@ -582,7 +675,7 @@ character replaced with `?`.
 | --- | --- | --- | --- |
 | `node.name` | string | required | `[A-Z0-9]{1,6}(-[0-9]{1,2})?` |
 | `node.contact` | string | none; required when `url_items` is true | at most 128 characters, fullmatch `[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}` or `https?://[!-~]+` |
-| `node.reply_from` | string | `SERVICE` | must be `SERVICE` |
+| `node.service_address` | string | `FCMS` | passes `inquiry.check_service_address`: 3 to 12 characters, fullmatch `[A-Z]+(-[A-Z0-9]+)?`, not in `RESERVED_ADDRESSES` |
 | `robot.menu_expiry_days` | integer | 7 | 1 to 90 |
 | `robot.max_wait_minutes` | integer | 360 | 1 to 10080 |
 | `robot.same_session_wait_seconds` | integer | 2 | 0 to 10 |
@@ -604,9 +697,7 @@ An "integer" is an `int` that is not a `bool`; any size is accepted from
 TOML and then range-checked. Every other top-level key, and every other key
 in these tables, is unknown. A table of the wrong type gives only its
 `must be a table` problem; the keys it should hold are not reported as
-`required`. A table of the wrong type
-gives only its `must be a table` problem; the keys it should hold are not
-reported as `required`.
+`required`.
 
 ### Refusal reasons
 
@@ -624,7 +715,7 @@ reported as `required`.
 | `<path>: must be a boolean` | `robot.url_items` not a `bool` |
 | `<path>: must be a list of strings` | `deny_networks` or `blocked` not a list, or with a non-string element |
 | `<path>: out of range` | an integer outside its bounds |
-| `<path>: invalid value` | `node.name`, `node.contact`, `node.reply_from`, `service[i].verb`, `service[i].description` failing their rule; `robot.deny_networks[i]` or `robot.blocked[i]` failing (index in the path); `limits.accounts.<CALL>` with a bad callsign |
+| `<path>: invalid value` | `node.name`, `node.contact`, `node.service_address`, `service[i].verb`, `service[i].description` failing their rule; `robot.deny_networks[i]` or `robot.blocked[i]` failing (index in the path); `limits.accounts.<CALL>` with a bad callsign |
 | `service[i].verb: reserved` | `LIST`, `HELP`, `MORE` (`UPDATE_CAT` already fails the pattern) |
 | `service[i].verb: duplicate` | the same verb as an earlier service |
 | `service[i].handler: unknown handler` | not in `HANDLERS` |
@@ -707,6 +798,16 @@ are allowed:
 Subjects, bodies, arguments, URLs, catalog text and exception messages are
 never logged; for an exception, its class name is.
 
+## Lab check
+
+After the tests pass, from Winlink Express against the loopback B2F lab
+server, never Winlink's own servers: send `HELP` to `FCMS`, and `LIST` and
+a static ID to `INQUIRY` with subject `REQUEST`. Each gets its reply in
+the next session. Record how Express shows `From: FCMS`, `Type: Private`
+and the `LIST` reply. Whether Express accepts `FCMS` as an address is the
+lab test "Express addresses the node's service address" in
+[ON-AIR-TESTS.md](ON-AIR-TESTS.md).
+
 ## Replies and Auto-Submitted
 
 Replies carry no `Auto-Submitted` header. They go only to the account's
@@ -715,7 +816,8 @@ mailbox on this node; revisit when replies can leave the node.
 ## Left for later slices
 
 Same-session wait; `QTH` (slice 2); cache, fetch worker, URL items and
-`url:` targets (3); menus, `SERVICE` replies and `MORE` (4); `WX`,
+`url:` targets (3); menus, menu replies (`parse_menu_reply`) and `MORE`
+(4); `WX`,
 `ALERTS`, `SOLAR` (5); `NEWS`, `WIKI` and splitting (6); limit notices,
 node-wide caps, `parts_per_item`, `status`, the janitor and retention (7);
 `cmd:` targets and the handler registry's first entries; the "could not
@@ -731,10 +833,11 @@ Made for this contract on 2026-11-25, against INQUIRY-ROBOT.md:
 1. **The hook is in `lab_mailbox.py`, not `store.py`.** The acceptance
    transaction is `LabMailboxService.store_message`; `SQLiteStore` has no
    transaction for B2F mail.
-2. **All three robot addresses are queued; only `INQUIRY` is processed.**
-   A message without `INQUIRY` is `ignored` with reason `unsupported`, so
-   `QTH` reports and menu replies received before slices 2 and 4 are not
-   answered later.
+2. **Three addresses are queued, two are processed.** `INQUIRY`, `QTH`
+   and the service address are queued when they are in `To:`. `INQUIRY`
+   and the service address are processed; a message with neither is
+   `ignored` with reason `unsupported`, so `QTH` reports received before
+   slice 2 are not answered later. Mail to `SERVICE` is not queued.
 3. **Headers come from a public `b2_message.message_headers`**, the same
    loop that validates framing, so the robot and the mailbox cannot
    disagree about where a header ends. This makes `b2_message.py` a fourth
@@ -755,12 +858,13 @@ Made for this contract on 2026-11-25, against INQUIRY-ROBOT.md:
    counted from `robot_inbox.reason = 'parse_error'`, not from replies.
 9. **`LIST` is cut at 12,000 characters** with a count of what was left
    out, instead of being split into parts.
-10. **The rejected-lines reply lists at most 20 lines**; a 4,000-line body
-    of bad lines gives one reply of bounded size.
+10. **Rejected-lines replies list at most 20 lines**, in both layers; a
+    4,000-line body of bad lines gives one reply of bounded size.
 11. **Static text files** are limited to 12,000 bytes and to printable
     ASCII and line ends; tabs refuse to start. Line ends are normalised.
-12. **`node.reply_from` must be `SERVICE`.** The key stays for later use;
-    another value would need its own loop rule.
+12. **The hook reads the service address from `robot_meta`**, written by
+    `Robot.__init__`, with `FCMS` when there is none. The B2F server has
+    no robot configuration, and `b2f.py` stays unchanged.
 13. **Footer:** every reply ends with an empty line and `via <node.name>`.
 14. **Header values are read as ISO-8859-1**, the first `Subject` and
     `From` win, and an undecodable body is the message error
@@ -779,11 +883,24 @@ Made for this contract on 2026-11-25, against INQUIRY-ROBOT.md:
     hook, so it cannot block the client's outbox.
 21. **`main run` survives a failing pass**; `--once` reports it with exit
     status 1.
+22. **Slice 1 reads all native mail as commands.** `parse_menu_reply` is
+    not called and no menus exist, so the body of a menu reply is read as
+    commands (`2` is `unknown command`). The table "Decide menu reply or
+    commands" in INQUIRY-ROBOT.md, section 3, comes with slice 4.
+23. **Message-level replies are parts 1 to 3 of `seq` 0**: `INQUIRY` error
+    or rejected lines, the pointer reply, native error or rejected lines.
+    A message to both addresses can get all three.
+24. **A message-level error in either layer makes the message
+    `parse_error`**, and counts once toward `invalid_per_day`; the items
+    of the other layer still run.
+25. **`HELP` lists native commands only.** Its last line sends `LIST`,
+    catalog IDs and web addresses to `INQUIRY`. The `INQUIRY` error and
+    rejected-lines replies end with `INQUIRY_TAKES`, not `HELP_LINES`.
 
 ## Open questions
 
 1. Is a silent limit acceptable in the lab until slice 7 adds notices, or
    should slice 1 send the notice for `messages_per_day` at least?
-2. Should `QTH` and `SERVICE` mail arriving before their slices stay
-   `queued` instead of `ignored`, so they are answered once supported?
-   Leaving them queued means the worker must skip them on every pass.
+2. Should `QTH` mail arriving before slice 2 stay `queued` instead of
+   `ignored`, so it is answered once supported? Leaving it queued means
+   the worker must skip it on every pass.
