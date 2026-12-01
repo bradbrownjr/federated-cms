@@ -123,6 +123,16 @@ def copy_basic(directory: Path, extra_toml: str = "") -> Path:
     return path
 
 
+class _ClosingConnection(sqlite3.Connection):
+    """sqlite3.Connection whose with block closes it, not only commits."""
+
+    def __exit__(self, *exc):
+        try:
+            return super().__exit__(*exc)
+        finally:
+            self.close()
+
+
 class RobotEnv:
     """A temporary database with the lab mailbox, the robot schema and a known salt."""
 
@@ -143,7 +153,8 @@ class RobotEnv:
         testcase.addCleanup(patcher.stop)
 
     def db(self) -> sqlite3.Connection:
-        con = sqlite3.connect(self.path, isolation_level=None)
+        """A connection that also closes at the end of a with block (Windows cannot delete open files)."""
+        con = sqlite3.connect(self.path, isolation_level=None, factory=_ClosingConnection)
         con.row_factory = sqlite3.Row
         return con
 

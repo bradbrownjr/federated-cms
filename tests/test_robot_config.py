@@ -311,6 +311,7 @@ class RefusalTests(ConfigCase):
             ("[catalog]\nfile = 3\n", "catalog.file: must be a string"),
             ('[catalog]\nfile = "nothere.tsv"\n', "catalog.file: not found"),
             ('[catalog]\nfile = "files"\n', "catalog.file: not found"),
+            ('[catalog]\nfile = "a\\u0000b.tsv"\n', "catalog.file: not found"),
             ('[catalog]\nfile = "../outside.tsv"\n', "catalog.file: outside config directory"),
             (f'[catalog]\nfile = "{(self.root / "outside.tsv").as_posix()}"\n', "catalog.file: outside config directory"),
         ]

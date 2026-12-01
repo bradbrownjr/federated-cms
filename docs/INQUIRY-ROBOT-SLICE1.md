@@ -720,7 +720,7 @@ in these tables, is unknown. A table of the wrong type gives only its
 | `service[i].verb: duplicate` | the same verb as an earlier service |
 | `service[i].handler: unknown handler` | not in `HANDLERS` |
 | `catalog.file: outside config directory` | the resolved path is not inside the resolved config directory |
-| `catalog.file: not found` | not a readable regular file |
+| `catalog.file: not found` | not a readable regular file, including a path the operating system cannot use (for example one containing NUL) |
 | `catalog.file: too large` | over 2,000,000 bytes (rows are then not read) |
 | `catalog: too many entries` | more than 10,000 entry rows (lines that, after removing one trailing `\r`, are not empty and do not start with `#`); rows are then not checked |
 | `catalog:<n>: <reason>` | a bad row; `n` is the 1-based line number; see below |
@@ -896,6 +896,13 @@ Made for this contract on 2026-11-25, against INQUIRY-ROBOT.md:
 25. **`HELP` lists native commands only.** Its last line sends `LIST`,
     catalog IDs and web addresses to `INQUIRY`. The `INQUIRY` error and
     rejected-lines replies end with `INQUIRY_TAKES`, not `HELP_LINES`.
+26. **An autoresponder at an account can answer the robot.** Replies come
+    `From:` the service address, so a Reply, or an automatic reply, goes
+    back to it and is processed. Native rejected-lines replies are not
+    `parse_error`, so `invalid_per_day` does not bound them;
+    `requests_per_hour` and `messages_per_day` do (10 an hour, 100 a day
+    by default). Revisit with `Auto-Submitted` handling when replies can
+    leave the node.
 
 ## Open questions
 
