@@ -230,13 +230,18 @@ class MigrationTests(unittest.TestCase):
         ])
 
     def test_opening_adds_the_table_and_changes_nothing_else(self):
+        slice3 = ("fetch_cache", "fetch_tasks", "fetch_hosts", "fetch_log", "robot_item_waits")
         env = MigratedEnv(self)
         after = env.snapshot()
         self.assertEqual(after.pop("robot_positions"), [])
+        for table in slice3:  # docs/INQUIRY-ROBOT-SLICE3.md
+            self.assertEqual(after.pop(table, []), [])
         self.assertEqual(after, env.before)
         env.robot()
         after = env.snapshot()
         after.pop("robot_positions")
+        for table in slice3:
+            self.assertEqual(after.pop(table, []), [])
         self.assertEqual(after, env.before)  # salt and service address unchanged
         self.assertEqual(env.query("SELECT value FROM robot_meta WHERE name='mid_salt'")[0]["value"], SALT)
 
