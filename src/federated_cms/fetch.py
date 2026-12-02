@@ -216,6 +216,11 @@ def _url(value, ports, error_url=None):
         raise FetchURLError('invalid URL', error_url) from exc
 
 
+def normalize_url(url: str, *, ports: "Iterable[int]" = (80, 443)) -> str:
+    """Validate and normalize a URL without performing network access."""
+    return _url(url, tuple(ports))[0]
+
+
 def _remaining(deadline, url):
     """Return positive remaining time or signal the total deadline."""
     remaining = deadline - time.monotonic()

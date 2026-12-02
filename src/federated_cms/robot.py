@@ -3,9 +3,11 @@
 from __future__ import annotations
 import argparse
 import base64
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
+import email.utils
 import hashlib
+import importlib.metadata
 import json
 import logging
 import re
@@ -13,8 +15,11 @@ import secrets
 import sqlite3
 import sys
 import time
+import threading
+import signal
+from urllib.parse import urlsplit
 
-from . import inquiry, b2_message
+from . import inquiry, b2_message, fetch, plaintext
 from .robot_config import ConfigError, RobotConfig, Limits, CatalogEntry, ServiceConfig, load_config
 from .store import SQLiteStore, StoreUnavailable
 
@@ -48,6 +53,32 @@ CREATE TABLE IF NOT EXISTS robot_positions (
 account TEXT PRIMARY KEY, reported_at TEXT NOT NULL, received_at TEXT NOT NULL,
 mid TEXT NOT NULL, latitude REAL NOT NULL, longitude REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS robot_positions_received ON robot_positions(received_at);
+CREATE TABLE IF NOT EXISTS fetch_cache (
+key TEXT PRIMARY KEY, service TEXT NOT NULL, url TEXT NOT NULL, status INTEGER NOT NULL,
+content_type TEXT, content BLOB NOT NULL, bytes INTEGER NOT NULL, fetched_at TEXT NOT NULL,
+fresh_until TEXT NOT NULL, stale_until TEXT NOT NULL, last_used_at TEXT NOT NULL,
+last_error TEXT, last_error_at TEXT);
+CREATE INDEX IF NOT EXISTS fetch_cache_lru ON fetch_cache(last_used_at);
+CREATE INDEX IF NOT EXISTS fetch_cache_stale ON fetch_cache(stale_until);
+CREATE TABLE IF NOT EXISTS fetch_tasks (
+key TEXT PRIMARY KEY, service TEXT NOT NULL, url TEXT NOT NULL, accept TEXT NOT NULL,
+max_bytes INTEGER NOT NULL, host TEXT NOT NULL, freshness INTEGER NOT NULL,
+max_stale INTEGER NOT NULL, reason TEXT NOT NULL CHECK (reason IN ('demand','schedule')),
+attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at TEXT NOT NULL, lease_token TEXT,
+lease_until TEXT, last_error TEXT, created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS fetch_tasks_ready ON fetch_tasks(next_attempt_at);
+CREATE INDEX IF NOT EXISTS fetch_tasks_host ON fetch_tasks(host);
+CREATE TABLE IF NOT EXISTS fetch_hosts (host TEXT PRIMARY KEY,
+consecutive_failures INTEGER NOT NULL DEFAULT 0, down_until TEXT, last_success_at TEXT,
+last_error TEXT, last_attempt_at TEXT NOT NULL, failure_key TEXT,
+failure_keys INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS fetch_log (started_at TEXT NOT NULL, host TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS fetch_log_started ON fetch_log(started_at);
+CREATE TABLE IF NOT EXISTS robot_item_waits (
+item_id INTEGER NOT NULL REFERENCES robot_items(id) ON DELETE CASCADE,
+cache_key TEXT NOT NULL, error TEXT, PRIMARY KEY (item_id, cache_key));
+CREATE INDEX IF NOT EXISTS robot_item_waits_key ON robot_item_waits(cache_key);
+
 """
 
 POSITION_RETENTION = timedelta(days=90)
@@ -193,10 +224,10 @@ def reply_mid(salt, account, inbound_mid, seq, part):
     ).decode('ascii')[:12]
 
 
-def make_subject(prefix, label, suffix=''):
+def make_subject(prefix, label, suffix='', marker=''):
     """Format a bounded printable subject."""
     label = ''.join(c if ' ' <= c <= '~' else '?' for c in label)
-    end = ': ' + suffix if suffix else ''
+    end = (': ' + suffix if suffix else '') + marker
     result = prefix + ' - ' + label + end
     if len(result) > 80:
         n = 80 - len(prefix) - 3 - len(end) - 3
@@ -257,9 +288,18 @@ class Robot:
             fault,
         )
         self._next_prune = None
+        self._extract_memo = {}
         try:
             with store._connect() as con:
                 initialize_schema(con)
+                rows = con.execute("SELECT id,created_at FROM robot_items "
+                                   "WHERE deadline=created_at "
+                                   "AND state IN ('ready','processing')").fetchall()
+                for item in rows:
+                    created = datetime.fromisoformat(item['created_at'].replace('Z', '+00:00'))
+                    deadline = stamp(created + timedelta(minutes=config.max_wait_minutes))
+                    con.execute('UPDATE robot_items SET deadline=? WHERE id=?',
+                                (deadline, item['id']))
                 con.execute(
                     "INSERT OR IGNORE INTO robot_meta VALUES ('mid_salt',?)",
                     (secrets.token_hex(16),),
@@ -292,8 +332,9 @@ class Robot:
             if item:
                 row = con.execute(
                     "SELECT * FROM robot_items WHERE state='ready' OR "
-                    "(state='processing' AND lease_until<=?) ORDER BY id LIMIT 1",
-                    (ts,),
+                    "(state='processing' AND lease_until<=?) OR "
+                    "(state='waiting' AND deadline<=?) ORDER BY id LIMIT 1",
+                    (ts, ts),
                 ).fetchone()
             else:
                 row = con.execute(
@@ -344,12 +385,16 @@ class Robot:
                     con.execute('BEGIN IMMEDIATE')
                     now = self.clock()
                     deleted = prune_positions(con, now)
+                    counts = prune_fetch(con, now, cache_max_bytes=self.config.cache_max_bytes)
+                    counts['qth_mail'] = prune_qth_mail(con, now)
                     self._fault('prune.inside')
                     con.execute('COMMIT')
                 self._next_prune = now + PRUNE_INTERVAL
                 self._fault('prune.after')
                 if deleted:
                     log.info('event=prune deleted=%s', deleted)
+                if any(counts.values()):
+                    log.info('event=janitor %s', ' '.join(f'{k}={v}' for k, v in counts.items()))
             claim = self._claim(False)
             if claim is not None:
                 if claim[0] is not None:
@@ -757,7 +802,7 @@ class Robot:
                             kind,
                             json.dumps(asdict(item), sort_keys=True),
                             'ready' if seq <= limits.items_per_request else 'limited',
-                            ts,
+                            stamp(now + timedelta(minutes=self.config.max_wait_minutes)),
                             ts,
                         ),
                     )
@@ -864,36 +909,117 @@ class Robot:
             )
         raise ValueError('unknown item')
 
+    def _fetch_item(self, row, data, now):
+        """Decide whether a URL item needs a fetch or can be answered."""
+        label = data['value']
+        if row['kind'] == 'catalog':
+            entry = next((e for e in self.config.catalog if e.id == label), None)
+            if not entry or not entry.target.startswith('url:'):
+                return None
+            label = entry.target[4:]
+        elif row['kind'] != 'url' or not self.config.url_items:
+            return None
+        try:
+            spec = url_spec(label)
+        except fetch.FetchURLError:
+            return (None, None, make_subject('INQUIRY', label, 'refused'),
+                    ['This node does not fetch this address.'], 'error', None)
+        ts = stamp(now)
+        with self.store._connect() as con:
+            entry = con.execute('SELECT * FROM fetch_cache WHERE key=?', (spec.key,)).fetchone()
+            wait = con.execute('SELECT error FROM robot_item_waits WHERE item_id=? AND cache_key=?',
+                               (row['id'], spec.key)).fetchone()
+        error = wait['error'] if wait else None
+        fresh = bool(entry and entry['fetched_at'] <= ts and (
+            ts < entry['fresh_until'] or entry['fetched_at'] >= row['created_at']))
+        usable = bool(entry and entry['fetched_at'] <= ts < entry['stale_until'])
+        stale = not fresh and usable and (error is not None or ts >= row['deadline'])
+        host = urlsplit(spec.url).hostname
+        if fresh or stale:
+            status = entry['status']
+            if not 200 <= status < 300:
+                return (spec, entry, make_subject('INQUIRY', label, f'HTTP {status}'),
+                        [f'The server answered HTTP {status}.'], 'error', None)
+            if not _text_type(entry['content_type']):
+                return (spec, entry, make_subject('INQUIRY', label, 'not text'),
+                        ['The address did not return a text page.'], 'error', None)
+            memo_key = (spec.key, entry['fetched_at'], entry['content_type'])
+            doc = self._extract_memo.get(memo_key)
+            if doc is None:
+                date = datetime.fromisoformat(entry['fetched_at'].replace('Z', '+00:00'))
+                doc = plaintext.extract(entry['content'], url=spec.url, fetched_at=date,
+                                        content_type=entry['content_type'])
+                if len(self._extract_memo) >= EXTRACT_MEMO:
+                    del self._extract_memo[next(iter(self._extract_memo))]
+                self._extract_memo[memo_key] = doc
+            if doc.title is not None and len(doc.title) > TITLE_MAX:
+                doc = replace(doc, title=doc.title[:TITLE_MAX - 3] + '...')
+            lines = plaintext.render(doc).splitlines()
+            marker = ''
+            if stale:
+                date = datetime.fromisoformat(entry['fetched_at'].replace('Z', '+00:00'))
+                age = int((now - date).total_seconds() // 60)
+                marker = stale_marker(age)
+                lines = [f'{host} unavailable, try later.',
+                         f'Older copy follows, age {age} min.', ''] + lines
+            return (spec, entry, make_subject('INQUIRY', label, marker=marker), lines,
+                    'content', 'stale' if stale else 'fresh')
+        if error in PERMANENT_ERRORS:
+            if error == 'FetchConfigError':
+                raise ValueError('fetch configuration')
+            if error == 'FetchTooLargeError':
+                suffix, message = 'too large', 'The page is larger than this node fetches.'
+            elif error == 'FetchEncodingError':
+                suffix = 'unreadable'
+                message = 'The page uses a content encoding this node cannot read.'
+            else:
+                suffix, message = 'refused', 'This node does not fetch this address.'
+            return spec, None, make_subject('INQUIRY', label, suffix), [message], 'error', None
+        if ts >= row['deadline']:
+            return (spec, None, make_subject('INQUIRY', label, 'try later'),
+                    [f'Could not reach {host}; try later.'], 'error', None)
+        if row['steps'] >= MAX_STEPS:
+            raise _StepError()
+        return spec, None, None, None, None, None
+
     def _item(self, row, token):
-        """Handle item."""
+        """Build and atomically commit an item reply or a fetch wait."""
         data = json.loads(row['request_json'])
         failed = False
+        spec = None
+        entry = None
+        source = None
         try:
             self._fault('item.build')
-            subject, lines, kind = self._item_reply(row, data)
-            prepared = self._prepare_reply(row, row['seq'], 1, subject, lines)
+            decision = self._fetch_item(row, data, self.clock())
+            if decision is None:
+                subject, lines, kind = self._item_reply(row, data)
+            else:
+                spec, entry, subject, lines, kind, source = decision
+            prepared = (self._prepare_reply(row, row['seq'], 1, subject, lines)
+                        if subject is not None else None)
+        except sqlite3.Error:
+            raise
         except Exception as exc:
             failed = True
             label = data['value'] + (
                 ' ' + data['arguments']
-                if data['arguments'] and row['kind'] in ('help', 'command')
-                else ''
+                if data['arguments'] and row['kind'] in ('help', 'command') else ''
             )
+            if row['kind'] == 'catalog':
+                target = next((e.target for e in self.config.catalog if e.id == label), '')
+                if target.startswith('url:'):
+                    label = target[4:]
             subject = make_subject(
                 self.config.service_address if row['kind'] in ('help', 'command') else 'INQUIRY',
-                label,
-                'error',
+                label, 'error',
             )
-            lines = [f"Could not process this item (ref {row['id']})."]
             kind = 'error'
-            log.warning(
-                'event=item_error account=%s mid=%s item=%s error_class=%s',
-                row['account'],
-                row['mid'],
-                row['id'],
-                type(exc).__name__,
-            )
-            prepared = self._prepare_reply(row, row['seq'], 1, subject, lines)
+            error_class = 'steps' if isinstance(exc, _StepError) else type(exc).__name__
+            log.warning('event=item_error account=%s mid=%s item=%s error_class=%s',
+                        row['account'], row['mid'], row['id'], error_class)
+            prepared = self._prepare_reply(row, row['seq'], 1, subject,
+                                           [f"Could not process this item (ref {row['id']})."])
         self._fault('item.before')
         with self.store._connect() as con:
             con.execute('BEGIN IMMEDIATE')
@@ -902,25 +1028,457 @@ class Robot:
             if not self._valid(con, 'robot_items', row, token, ts):
                 con.execute('ROLLBACK')
                 return
-            fits = self._deposit(con, row, prepared, row['id'], kind, now)
-            state = ('failed' if failed else 'done') if fits else 'limited'
-            con.execute(
-                'UPDATE robot_items SET '
-                'state=?,error=?,finished_at=?,lease_token=NULL,lease_until=NULL '
-                'WHERE id=?',
-                (state, 'internal_error' if failed and fits else None, ts, row['id']),
-            )
+            if prepared is None:
+                current = con.execute('SELECT * FROM fetch_cache WHERE key=?',
+                                      (spec.key,)).fetchone()
+                if current and current['fetched_at'] <= ts < current['fresh_until']:
+                    state = 'ready'
+                else:
+                    day = ts[:10] + 'T00:00:00.000000Z'
+                    tomorrow = stamp((now + timedelta(days=1)).replace(
+                        hour=0, minute=0, second=0, microsecond=0))
+                    replies = con.execute(
+                        "SELECT COUNT(*) FROM robot_replies WHERE account=? AND kind!='notice' "
+                        'AND created_at>=? AND created_at<?', (row['account'], day, tomorrow)
+                    ).fetchone()[0]
+                    waiting = con.execute(
+                        "SELECT COUNT(*) FROM robot_items WHERE account=? AND state='waiting' "
+                        'AND id!=?', (row['account'], row['id'])
+                    ).fetchone()[0]
+                    limit = self.config.limits_for(row['account']).messages_per_day
+                    if replies + waiting + 1 > limit:
+                        state = 'limited'
+                        con.execute('DELETE FROM robot_item_waits WHERE item_id=?', (row['id'],))
+                    else:
+                        _insert_task(con, spec, 'demand', ts)
+                        con.execute('INSERT INTO robot_item_waits VALUES (?,?,NULL) '
+                                    'ON CONFLICT(item_id,cache_key) DO UPDATE SET error=NULL',
+                                    (row['id'], spec.key))
+                        state = 'waiting'
+                con.execute('UPDATE robot_items SET state=?,attempts=?,steps=steps+?,'
+                            'lease_token=NULL,lease_until=NULL,finished_at=? WHERE id=?',
+                            (state, row['attempts'] + 1 if state == 'limited' else 0,
+                             0 if state == 'limited' else 1,
+                             ts if state == 'limited' else None, row['id']))
+            else:
+                fits = self._deposit(con, row, prepared, row['id'], kind, now)
+                state = ('failed' if failed else 'done') if fits else 'limited'
+                con.execute('UPDATE robot_items SET state=?,error=?,finished_at=?,lease_token=NULL,'
+                            'lease_until=NULL WHERE id=?',
+                            (state, 'internal_error' if failed and fits else None, ts, row['id']))
+                con.execute('DELETE FROM robot_item_waits WHERE item_id=?', (row['id'],))
+                if entry is not None:
+                    con.execute('UPDATE fetch_cache SET last_used_at=? WHERE key=?', (ts, spec.key))
             self._fault('item.inside')
             con.execute('COMMIT')
         self._fault('item.after')
-        log.info(
-            'event=item account=%s mid=%s item=%s kind=%s outcome=%s',
-            row['account'],
-            row['mid'],
-            row['id'],
-            row['kind'],
-            state,
-        )
+        log.info('event=item account=%s mid=%s item=%s kind=%s outcome=%s%s',
+                 row['account'], row['mid'], row['id'], row['kind'], state,
+                 ' source=' + source if source else '')
+
+
+class _StepError(Exception):
+    """An item exceeded its maximum number of fetch needs."""
+
+
+URL_ACCEPT = 'text/html,application/xhtml+xml,text/plain;q=0.9,text/*;q=0.8'
+URL_MAX_BYTES = 500_000
+URL_FRESHNESS = timedelta(hours=1)
+URL_MAX_STALE = timedelta(hours=24)
+FETCH_CONCURRENCY = 4
+FETCH_LEASE_SECONDS = 120
+BACKOFF_MAX = timedelta(minutes=30)
+RETRY_AFTER_MAX = timedelta(minutes=60)
+HOST_DOWN_AFTER = 3
+MAX_STEPS = 8
+TITLE_MAX = 200
+FETCH_LOG_RETENTION = timedelta(hours=24)
+HOST_RETENTION = timedelta(days=7)
+PERMANENT_ERRORS = frozenset({
+    'FetchURLError', 'FetchAddressError', 'FetchRedirectError', 'FetchTooLargeError',
+    'FetchEncodingError', 'FetchConfigError',
+})
+HOST_FAILURES = frozenset({
+    'FetchConnectError', 'FetchTimeoutError', 'FetchTLSError', 'http_502', 'http_503', 'http_504',
+})
+EXTRACT_MEMO = 32
+FETCH_THREAD_STEPS = 1
+
+
+@dataclass(frozen=True)
+class FetchSpec:
+    """A cache key and the parameters used to retrieve it."""
+
+    key: str
+    url: str
+    accept: str
+    max_bytes: int
+    freshness: timedelta
+    max_stale: timedelta
+
+
+def url_spec(url):
+    """Build the shared fetch specification for a URL."""
+    url = fetch.normalize_url(url)
+    return FetchSpec('url|' + URL_ACCEPT + '|' + url, url, URL_ACCEPT, URL_MAX_BYTES,
+                     URL_FRESHNESS, URL_MAX_STALE)
+
+
+def user_agent(config):
+    """Build the identifying agent string for requests."""
+    if config.contact is None:
+        raise ValueError('contact required')
+    try:
+        version = importlib.metadata.version('federated-cms')
+    except importlib.metadata.PackageNotFoundError:
+        version = 'unknown'
+    return f'federated-cms/{version} ({config.node_name}; {config.contact})'
+
+
+def backoff(attempts):
+    """Return the exponential retry delay."""
+    if attempts < 1:
+        raise ValueError('invalid attempts')
+    return timedelta(minutes=2 ** min(attempts - 1, 5)) if attempts < 6 else BACKOFF_MAX
+
+
+def retry_after(value, now):
+    """Parse a Retry-After header into an uncapped delay."""
+    if value is None:
+        return None
+    try:
+        value = value.strip(' \t')
+        if re.fullmatch(r'[0-9]{1,10}', value):
+            return timedelta(seconds=int(value))
+        date = email.utils.parsedate_to_datetime(value)
+        if date.tzinfo is None:
+            date = date.replace(tzinfo=timezone.utc)
+        return max(date - now, timedelta(0))
+    except Exception:
+        return None
+
+
+def stale_marker(age_minutes):
+    """Format the age marker used in stale subjects."""
+    if age_minutes < 0:
+        raise ValueError('negative age')
+    if age_minutes < 120:
+        return f' (cached {age_minutes}m)'
+    if age_minutes < 2880:
+        return f' (cached {age_minutes // 60}h)'
+    return f' (cached {age_minutes // 1440}d)'
+
+
+def prefetch_schedule(config):
+    """Return unique configured catalog URL schedules."""
+    result = []
+    seen = set()
+    if config.prefetch_minutes:
+        for entry in config.catalog:
+            if entry.target.startswith('url:'):
+                spec = url_spec(entry.target[4:])
+                if spec.key not in seen:
+                    seen.add(spec.key)
+                    result.append((spec, timedelta(minutes=config.prefetch_minutes)))
+    return tuple(result)
+
+
+def _text_type(content_type):
+    """Identify content types that can be rendered as text."""
+    if content_type is None:
+        return True
+    media = content_type.split(';', 1)[0].strip().lower()
+    return media.startswith('text/') or media == 'application/xhtml+xml'
+
+
+def _cap_cache(con, maximum, keep=None):
+    """Evict least recently used entries until the byte cap is met."""
+    count = 0
+    while con.execute('SELECT COALESCE(SUM(bytes),0) FROM fetch_cache').fetchone()[0] > maximum:
+        row = con.execute(
+            'SELECT key FROM fetch_cache WHERE key != ? ORDER BY last_used_at,key LIMIT 1',
+            (keep or '',),
+        ).fetchone()
+        if row is None:
+            break
+        count += con.execute('DELETE FROM fetch_cache WHERE key=?', (row[0],)).rowcount
+    return count
+
+
+def prune_fetch(con, now, *, cache_max_bytes):
+    """Prune cache and worker bookkeeping in the caller's transaction."""
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError('naive time')
+    ts = stamp(now)
+    counts = {}
+    counts['cache'] = con.execute(
+        'DELETE FROM fetch_cache WHERE stale_until<=? OR fetched_at>?', (ts, ts)
+    ).rowcount
+    counts['cache'] += _cap_cache(con, cache_max_bytes)
+    counts['waits'] = con.execute(
+        "DELETE FROM robot_item_waits WHERE NOT EXISTS (SELECT 1 FROM robot_items i "
+        "WHERE i.id=robot_item_waits.item_id AND i.state IN ('ready','processing','waiting'))"
+    ).rowcount
+    counts['tasks'] = con.execute(
+        "DELETE FROM fetch_tasks WHERE reason='demand' AND (lease_until IS NULL OR lease_until<=?) "
+        "AND NOT EXISTS (SELECT 1 FROM robot_item_waits w JOIN robot_items i ON i.id=w.item_id "
+        "WHERE w.cache_key=fetch_tasks.key AND i.state='waiting')", (ts,)
+    ).rowcount
+    counts['hosts'] = con.execute(
+        'DELETE FROM fetch_hosts WHERE last_attempt_at<=? '
+        'AND (down_until IS NULL OR down_until<=?)',
+        (stamp(now - HOST_RETENTION), ts),
+    ).rowcount
+    counts['fetch_log'] = con.execute(
+        'DELETE FROM fetch_log WHERE started_at<=?', (stamp(now - FETCH_LOG_RETENTION),)
+    ).rowcount
+    return counts
+
+
+def prune_qth_mail(con, now):
+    """Delete expired raw position reports that have finished dispatch."""
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError('naive time')
+    return con.execute(
+        "DELETE FROM shared_lab_mailbox_messages WHERE direction='in' AND EXISTS ("
+        'SELECT 1 FROM robot_inbox r WHERE r.account=shared_lab_mailbox_messages.account '
+        "AND r.mid=shared_lab_mailbox_messages.mid AND instr(',' || r.addresses || ',', ',QTH,')>0 "
+        "AND r.state IN ('done','failed','ignored') AND r.received_at<=?)",
+        (stamp(now - POSITION_RETENTION),),
+    ).rowcount
+
+
+def _insert_task(con, spec, reason, ts):
+    """Insert a task, preserving any existing task's lease and backoff."""
+    con.execute(
+        'INSERT INTO fetch_tasks (key,service,url,accept,max_bytes,host,freshness,max_stale,'
+        'reason,attempts,next_attempt_at,created_at) VALUES (?,?,?,?,?,?,?,?,?,0,?,?) '
+        "ON CONFLICT(key) DO UPDATE SET reason=CASE WHEN excluded.reason='demand' "
+        "THEN 'demand' ELSE fetch_tasks.reason END",
+        (spec.key, spec.key.split('|', 1)[0], spec.url, spec.accept, spec.max_bytes,
+         urlsplit(spec.url).hostname, int(spec.freshness.total_seconds()),
+         int(spec.max_stale.total_seconds()), reason, ts, ts),
+    )
+
+
+class FetchWorker:
+    """Claim network work and publish results through database leases."""
+
+    def __init__(self, store, config, *, clock, fetch=None, lease_seconds=FETCH_LEASE_SECONDS,
+                 fault=None, scheduled=()):
+        """Configure a worker without opening the database."""
+        self.agent = user_agent(config)
+        self.store = store
+        self.config = config
+        self.clock = clock
+        self.fetch = fetch
+        self.lease_seconds = lease_seconds
+        self.fault = fault
+        self.scheduled = tuple(scheduled)
+        for pair in self.scheduled:
+            if (not isinstance(pair, (tuple, list)) or len(pair) != 2
+                    or not isinstance(pair[0], FetchSpec) or not isinstance(pair[1], timedelta)
+                    or pair[1] < timedelta(minutes=1)):
+                raise ValueError('invalid schedule')
+
+    def _fault(self, point):
+        """Invoke a configured crash injection hook."""
+        if self.fault:
+            self.fault(point)
+
+    def _schedule(self):
+        """Insert due scheduled tasks."""
+        if not self.scheduled:
+            return
+        with self.store._connect() as con:
+            con.execute('BEGIN IMMEDIATE')
+            now = self.clock()
+            ts = stamp(now)
+            inserted = 0
+            for spec, interval in self.scheduled:
+                task = con.execute('SELECT 1 FROM fetch_tasks WHERE key=?', (spec.key,)).fetchone()
+                cache = con.execute('SELECT fetched_at FROM fetch_cache WHERE key=?',
+                                    (spec.key,)).fetchone()
+                if not task and (not cache or cache[0] <= stamp(now - interval)):
+                    _insert_task(con, spec, 'schedule', ts)
+                    inserted += 1
+            self._fault('schedule.inside')
+            con.execute('COMMIT')
+        if inserted:
+            log.info('event=schedule inserted=%s', inserted)
+
+    def _claim(self):
+        """Claim one eligible task under all shared caps."""
+        self._fault('fetch_claim.before')
+        with self.store._connect() as con:
+            con.execute('BEGIN IMMEDIATE')
+            now = self.clock()
+            ts = stamp(now)
+            active = con.execute('SELECT COUNT(*) FROM fetch_tasks WHERE lease_until>?',
+                                 (ts,)).fetchone()[0]
+            recent = con.execute('SELECT COUNT(*) FROM fetch_log WHERE started_at>?',
+                                 (stamp(now - timedelta(hours=1)),)).fetchone()[0]
+            row = None
+            if active < FETCH_CONCURRENCY and recent < self.config.node_fetches_per_hour:
+                row = con.execute(
+                    'SELECT t.* FROM fetch_tasks t WHERE t.next_attempt_at<=? '
+                    'AND (t.lease_until IS NULL OR t.lease_until<=?) '
+                    'AND NOT EXISTS (SELECT 1 FROM fetch_tasks x WHERE x.host=t.host '
+                    'AND x.lease_until>?) AND NOT EXISTS (SELECT 1 FROM fetch_hosts h '
+                    'WHERE h.host=t.host AND h.down_until>?) '
+                    "ORDER BY (t.reason='schedule'),t.next_attempt_at,t.created_at,t.key LIMIT 1",
+                    (ts, ts, ts, ts),
+                ).fetchone()
+            if row is None:
+                con.execute('COMMIT')
+                return None
+            token = secrets.token_hex(16)
+            con.execute('UPDATE fetch_tasks SET attempts=attempts+1,lease_token=?,lease_until=? '
+                        'WHERE key=?',
+                        (token, stamp(now + timedelta(seconds=self.lease_seconds)), row['key']))
+            con.execute('INSERT INTO fetch_log VALUES (?,?)', (ts, row['host']))
+            self._fault('fetch_claim.inside')
+            con.execute('COMMIT')
+        self._fault('fetch_claim.after')
+        return row, token
+
+    def _result(self, row, token, result):
+        """Commit a fetch outcome if its lease is still current."""
+        self._fault('fetch_result.before')
+        with self.store._connect() as con:
+            con.execute('BEGIN IMMEDIATE')
+            now = self.clock()
+            ts = stamp(now)
+            task = con.execute('SELECT * FROM fetch_tasks WHERE key=? AND lease_token=? '
+                               'AND lease_until>?', (row['key'], token, ts)).fetchone()
+            if task is None:
+                con.execute('ROLLBACK')
+                log.info('event=fetch_stale host=%s', row['host'])
+                return
+            cache = con.execute('SELECT * FROM fetch_cache WHERE key=?', (row['key'],)).fetchone()
+            usable = bool(cache and cache['fetched_at'] <= ts < cache['stale_until'])
+            kept = usable and 200 <= cache['status'] < 300
+            status = None
+            if isinstance(result, Exception):
+                code = type(result).__name__
+                outcome = 'failed' if code in PERMANENT_ERRORS else 'retry'
+            else:
+                status = result.status
+                retry = status == 429 or 500 <= status <= 599
+                retry = retry or (kept and not 200 <= status < 300 and status not in (404, 410))
+                outcome = 'retry' if retry else 'cached'
+                code = f'http_{status}' if retry else None
+            if outcome == 'cached':
+                content = result.content if 200 <= status < 300 and _text_type(
+                    result.content_type) else b''
+                con.execute(
+                    'INSERT OR REPLACE INTO fetch_cache VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                    (task['key'], task['service'], task['url'], status, result.content_type,
+                     content, len(content), ts, stamp(now + timedelta(seconds=task['freshness'])),
+                     stamp(now + timedelta(seconds=task['max_stale'])),
+                     ts, None, None),
+                )
+                _cap_cache(con, self.config.cache_max_bytes, task['key'])
+                con.execute('DELETE FROM fetch_tasks WHERE key=?', (task['key'],))
+                con.execute(
+                    'INSERT INTO fetch_hosts (host,last_attempt_at,last_success_at) VALUES (?,?,?) '
+                    'ON CONFLICT(host) DO UPDATE SET consecutive_failures=0,down_until=NULL,'
+                    'last_success_at=excluded.last_success_at,last_error=NULL,'
+                    'last_attempt_at=excluded.last_attempt_at,failure_key=NULL,failure_keys=0',
+                    (task['host'], ts, ts),
+                )
+                ids = con.execute('SELECT item_id FROM robot_item_waits WHERE cache_key=?',
+                                  (task['key'],)).fetchall()
+                con.execute('DELETE FROM robot_item_waits WHERE cache_key=?', (task['key'],))
+                for item in ids:
+                    con.execute("UPDATE robot_items SET state='ready' "
+                                "WHERE id=? AND state='waiting' "
+                                'AND NOT EXISTS (SELECT 1 FROM robot_item_waits WHERE item_id=?)',
+                                (item[0], item[0]))
+            else:
+                self._failure(con, task, now, code, outcome, usable, result)
+            self._fault('fetch_result.inside')
+            con.execute('COMMIT')
+        self._fault('fetch_result.after')
+        detail = ''
+        if status is not None:
+            detail += f' status={status}'
+        if code is not None:
+            detail += f' error_class={code}'
+        log.info('event=fetch host=%s outcome=%s attempts=%s%s',
+                 row['host'], outcome, task['attempts'], detail)
+
+    def _failure(self, con, task, now, code, outcome, usable, result):
+        """Apply retry bookkeeping and wake eligible waiting items."""
+        ts = stamp(now)
+        key = task['key']
+        con.execute('UPDATE fetch_cache SET last_error=?,last_error_at=? WHERE key=?',
+                    (code, ts, key))
+        con.execute('UPDATE robot_item_waits SET error=? WHERE cache_key=?', (code, key))
+        if outcome == 'failed' or usable:
+            con.execute("UPDATE robot_items SET state='ready' WHERE state='waiting' AND id IN "
+                        '(SELECT item_id FROM robot_item_waits WHERE cache_key=?)', (key,))
+        waiting = con.execute(
+            "SELECT 1 FROM robot_item_waits w JOIN robot_items i ON i.id=w.item_id "
+            "WHERE w.cache_key=? AND i.state='waiting' LIMIT 1", (key,)
+        ).fetchone()
+        known = any(spec.key == key for spec, _ in self.scheduled)
+        remove = (task['reason'] == 'demand' and (outcome == 'failed' or not waiting))
+        remove = remove or (task['reason'] == 'schedule' and not known)
+        if remove:
+            con.execute('DELETE FROM fetch_tasks WHERE key=?', (key,))
+        else:
+            delay = backoff(task['attempts'])
+            if not isinstance(result, Exception):
+                retry = retry_after(result.headers.get('retry-after'), now) or timedelta(0)
+                delay = max(delay, min(retry, RETRY_AFTER_MAX))
+            con.execute('UPDATE fetch_tasks SET next_attempt_at=?,last_error=?,lease_token=NULL,'
+                        'lease_until=NULL WHERE key=?', (stamp(now + delay), code, key))
+        con.execute('INSERT OR IGNORE INTO fetch_hosts (host,last_attempt_at) VALUES (?,?)',
+                    (task['host'], ts))
+        host = con.execute('SELECT * FROM fetch_hosts WHERE host=?', (task['host'],)).fetchone()
+        if code in HOST_FAILURES and outcome == 'retry':
+            failures = host['consecutive_failures'] + 1
+            first = host['failure_key'] if host['consecutive_failures'] else key
+            keys = host['failure_keys'] if host['consecutive_failures'] else 1
+            if key != first:
+                keys = 2
+            down = None
+            if failures >= HOST_DOWN_AFTER and keys == 2:
+                down = stamp(now + backoff(failures - 2))
+            con.execute('UPDATE fetch_hosts SET consecutive_failures=?,failure_key=?,'
+                        'failure_keys=?,down_until=? WHERE host=?',
+                        (failures, first, keys, down, task['host']))
+        con.execute('UPDATE fetch_hosts SET last_error=?,last_attempt_at=? WHERE host=?',
+                    (code, ts, task['host']))
+
+    def run_once(self):
+        """Schedule and perform at most one fetch."""
+        try:
+            self._schedule()
+            claim = self._claim()
+            if claim is None:
+                return False
+            row, token = claim
+            try:
+                call = self.fetch if self.fetch is not None else fetch.fetch
+                result = call(row['url'], user_agent=self.agent, accept=row['accept'],
+                              max_bytes=row['max_bytes'], deny_networks=self.config.deny_networks)
+            except Exception as exc:
+                result = exc
+            self._result(row, token, result)
+            return True
+        except sqlite3.Error as exc:
+            raise StoreUnavailable('robot unavailable') from exc
+
+    def run_until_idle(self, max_steps=100_000):
+        """Run until no task can be claimed or the step limit is reached."""
+        count = 0
+        for _ in range(max_steps):
+            if not self.run_once():
+                break
+            count += 1
+        return count
 
 
 def main(argv=None):
@@ -942,21 +1500,66 @@ def main(argv=None):
     if args.command == 'check':
         print('ok')
         return 0
-    robot = Robot(SQLiteStore(args.database), config, clock=lambda: datetime.now(timezone.utc))
+    store = SQLiteStore(args.database)
+    clock = lambda: datetime.now(timezone.utc)
+    robot = Robot(store, config, clock=clock)
+    schedule = prefetch_schedule(config)
+    if args.once:
+        worker = None
+        if config.contact:
+            worker = FetchWorker(store, config, clock=clock, scheduled=schedule)
+        try:
+            for _ in range(100):
+                items = robot.run_until_idle()
+                fetched = worker.run_until_idle() if worker else 0
+                if not items and not fetched:
+                    break
+            return 0
+        except Exception as exc:
+            log.error('event=run_error error_class=%s', type(exc).__name__)
+            return 1
+    stop = threading.Event()
+    threads = []
+
+    def handle_term(signum, frame):
+        """Interrupt the main loop on termination."""
+        raise KeyboardInterrupt()
+
+    def fetch_loop(worker):
+        """Run one fetch at a time until shutdown is requested."""
+        while True:
+            try:
+                count = worker.run_until_idle(max_steps=FETCH_THREAD_STEPS)
+            except Exception as exc:
+                log.error('event=run_error error_class=%s', type(exc).__name__)
+                count = 0
+            if stop.is_set():
+                return
+            if count < FETCH_THREAD_STEPS and stop.wait(1):
+                return
+
+    previous = signal.signal(signal.SIGTERM, handle_term)
     try:
+        if config.contact:
+            for index in range(FETCH_CONCURRENCY):
+                worker = FetchWorker(store, config, clock=clock, scheduled=schedule)
+                thread = threading.Thread(target=fetch_loop, args=(worker,), daemon=True,
+                                          name=f'fcms-fetch-{index + 1}')
+                threads.append(thread)
+                thread.start()
         while True:
             try:
                 robot.run_until_idle()
             except Exception as exc:
                 log.error('event=run_error error_class=%s', type(exc).__name__)
-                if args.once:
-                    return 1
-            else:
-                if args.once:
-                    return 0
             time.sleep(1)
     except KeyboardInterrupt:
         return 0
+    finally:
+        stop.set()
+        for thread in threads:
+            thread.join()
+        signal.signal(signal.SIGTERM, previous)
 
 
 if __name__ == '__main__':
