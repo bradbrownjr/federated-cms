@@ -10,6 +10,7 @@ location of a real station.
 from __future__ import annotations
 
 import dataclasses
+import json
 from datetime import datetime, timedelta, timezone
 import math
 import re
@@ -21,9 +22,10 @@ from unittest.mock import patch
 
 from federated_cms import CMSCore, SQLiteStore
 from federated_cms import robot as robot_module
-from federated_cms.inquiry import parse_position_report
+from federated_cms import inquiry
+from federated_cms.inquiry import PositionReportError, parse_position_report
 from federated_cms.robot import reply_mid
-from federated_cms.robot_config import ConfigError, load_config
+from federated_cms.robot_config import ConfigError, ServiceConfig, load_config
 from tests.robot_helpers import (
     ADDRESS, BASIC, FIXTURES, HELP_LINES, NODE, SALT, T0, Crash, FakeClock, RobotEnv,
     body_text, copy_basic, crlf, help_lines, message, native, parse_reply, subject_of,
@@ -113,6 +115,17 @@ def fault_once(point, exception=Crash, action=None):
                 raise exception(point)
     fault.state = state
     return fault
+
+
+def traced(con, call):
+    """Run call() and return the SQL statements it executed on con."""
+    statements = []
+    con.set_trace_callback(statements.append)
+    try:
+        call()
+    finally:
+        con.set_trace_callback(None)
+    return [statement.strip().split()[0].upper() for statement in statements]
 
 
 def log_events(logs):
@@ -212,7 +225,8 @@ class MigrationTests(unittest.TestCase):
         self.assertNotIn("robot_positions", env.before)
         self.assertEqual([(row[1], row[2], row[4], row[5]) for row in env.before["robot_inbox"]], [
             ("OLDHELP00001", "FCMS", "done", None), ("OLDLIST00001", "INQUIRY", "done", None),
-            ("OLDQTH000001", "QTH", "ignored", "unsupported"), ("OLDQTH000002", "QTH", "queued", None),
+            ("OLDQTH000001", "QTH", "ignored", "unsupported"), ("OLDQTH000003", "QTH", "processing", None),
+            ("OLDQTH000002", "QTH", "queued", None),
         ])
 
     def test_opening_adds_the_table_and_changes_nothing_else(self):
@@ -229,9 +243,17 @@ class MigrationTests(unittest.TestCase):
     def test_slice1_rows_keep_their_state_and_queued_reports_run(self):
         env = MigratedEnv(self)
         out_before = env.outbox()
-        self.assertEqual(env.run(), 1)  # OLDQTH000002 only
+        self.assertEqual(env.inbox("OLDQTH000003")["lease_until"], "2026-11-25T04:33:40.000000Z")
+        with self.assertLogs("federated_cms.robot", level="INFO") as logs:
+            self.assertEqual(env.run(), 2)  # the expired lease of OLDQTH000003 is taken, then OLDQTH000002
         old = env.inbox("OLDQTH000001")
         self.assertEqual((old["state"], old["reason"], old["attempts"]), ("ignored", "unsupported", 1))
+        leased = env.inbox("OLDQTH000003")
+        self.assertEqual((leased["state"], leased["reason"], leased["attempts"]), ("done", None, 2))
+        self.assertIsNone(leased["lease_token"])
+        events = log_events(logs)
+        self.assertEqual(matching(events, "position", "mid=OLDQTH000003", "outcome=stored"), ["INFO"])
+        self.assertEqual(matching(events, "position", "mid=OLDQTH000002", "outcome=stored"), ["INFO"])
         queued = env.inbox("OLDQTH000002")
         self.assertEqual((queued["state"], queued["reason"]), ("done", None))
         expected = parse_position_report("DATE: 2026/11/25 04:31\r\nLATITUDE: 33-33.3333S\r\n"
@@ -239,6 +261,41 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual(positions(env), [("N0CALL", "2026-11-25T04:31:00.000000Z", "2026-11-25T04:34:00.000000Z",
                                            "OLDQTH000002", expected.latitude, expected.longitude)])
         self.assertEqual(env.outbox(), out_before)
+
+    def test_reopening_keeps_positions(self):
+        env = MigratedEnv(self)
+        env.run()
+        before = positions(env)
+        self.assertEqual(len(before), 1)
+        store = SQLiteStore(env.path)
+        CMSCore(store).lab_mailbox()
+        robot = robot_module.Robot(store, env.config, clock=env.clock, lease_seconds=10)
+        self.assertEqual(positions(env), before)
+        robot.run_until_idle()
+        self.assertEqual(positions(env), before)
+
+    def test_table_without_index_gets_the_index(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "x.sqlite"
+            con = sqlite3.connect(path)
+            try:
+                con.execute("CREATE TABLE robot_positions (account TEXT PRIMARY KEY, reported_at TEXT NOT NULL, "
+                            "received_at TEXT NOT NULL, mid TEXT NOT NULL, latitude REAL NOT NULL, "
+                            "longitude REAL NOT NULL)")
+                con.execute("INSERT INTO robot_positions VALUES ('N0CALL', '2026-11-25T04:30:00.000000Z', "
+                            "'2026-11-25T04:33:00.000000Z', 'KEEP1', 11.5, -22.25)")
+                con.commit()
+            finally:
+                con.close()
+            CMSCore(SQLiteStore(path)).lab_mailbox()
+            con = sqlite3.connect(path)
+            try:
+                indexes = [row[1] for row in con.execute("PRAGMA index_list(robot_positions)")]
+                rows = con.execute("SELECT mid FROM robot_positions").fetchall()
+            finally:
+                con.close()
+        self.assertIn("robot_positions_received", indexes)
+        self.assertEqual(rows, [("KEEP1",)])
 
     def test_new_mail_after_migration(self):
         env = MigratedEnv(self)
@@ -526,14 +583,77 @@ class ReportLineTests(unittest.TestCase):
         self.assertEqual([subject_of(raw) for _, raw in self.env.outbox()],
                          ["FCMS - message: invalid body", "QTH - position report: invalid body"])
 
-    def test_inquiry_layer_reads_the_whole_body(self):
-        self.env.deliver(qth("INQ1", report() + "LIST\r\n", subject="REQUEST", to=("QTH", "INQUIRY")))
+    def test_inquiry_layer_skips_report_lines(self):
+        self.env.deliver(qth("INQ1", report() + "LIST\r\nNOPE!\r\n", subject="REQUEST", to=("QTH", "INQUIRY")))
+        self.env.run()
+        out = self.env.outbox()
+        self.assertEqual([subject_of(raw) for _, raw in out],
+                         ["INQUIRY - REQUEST: lines not understood", "INQUIRY: LIST"])
+        self.assertIn(b"\r\nLine 5: NOPE! (invalid item)\r\n\r\nINQUIRY takes", out[0][1])
+        self.assertNotIn(b"DATE", out[0][1])
+        self.assertEqual([row[3] for row in positions(self.env)], ["INQ1"])
+        self.assertEqual(self.env.inbox("INQ1")["reason"], None)
+
+    def test_inquiry_layer_with_only_report_lines_gives_nothing(self):
+        self.env.deliver(qth("INQ2", report(), subject="REQUEST", to=("QTH", "INQUIRY")))
+        self.env.run()
+        self.assertEqual(self.env.outbox(), [])
+        self.assertEqual((self.env.inbox("INQ2")["state"], self.env.inbox("INQ2")["reason"]), ("done", None))
+        self.assertEqual([row[3] for row in positions(self.env)], ["INQ2"])
+
+    def test_inquiry_layer_without_qth_reads_report_lines(self):
+        self.env.deliver(message("INQ3", report() + "LIST\r\n"))
         self.env.run()
         out = self.env.outbox()
         self.assertEqual([subject_of(raw) for _, raw in out],
                          ["INQUIRY - REQUEST: lines not understood", "INQUIRY: LIST"])
         self.assertIn(b"Line 1: DATE: 2026/11/25 04:30 (invalid item)", out[0][1])
-        self.assertEqual([row[3] for row in positions(self.env)], ["INQ1"])
+        self.assertEqual(positions(self.env), [])
+
+    def test_inquiry_empty_request_without_blanked_lines_is_still_an_error(self):
+        self.env.deliver(qth("INQ4", "\r\n; note\r\n", subject="REQUEST", to=("QTH", "INQUIRY")))
+        self.env.run()
+        self.assertEqual([subject_of(raw) for _, raw in self.env.outbox()],
+                         ["INQUIRY - REQUEST: empty request", "QTH - position report: invalid date"])
+
+    def test_inquiry_subject_is_still_checked(self):
+        self.env.deliver(qth("INQ5", report(), subject="POSITION REPORT", to=("QTH", "INQUIRY")))
+        self.env.run()
+        self.assertEqual([subject_of(raw) for _, raw in self.env.outbox()], ["INQUIRY - REQUEST: invalid subject"])
+        self.assertEqual([row[3] for row in positions(self.env)], ["INQ5"])
+
+    def test_line_ends_are_only_cr_and_lf(self):
+        # U+0085 is a line end for str.splitlines(), not for the parser: the whole line is a DATE line.
+        self.env.deliver(native("NEL1", "DATE: x\u0085HELP\r\n", to=("QTH", "FCMS")))
+        self.env.run()
+        self.assertEqual([subject_of(raw) for _, raw in self.env.outbox()], ["QTH - position report: invalid date"])
+        self.assertEqual(self.env.items(), [])
+
+    def test_key_is_trimmed_like_the_parser(self):
+        self.env.deliver(native("NBSP1", "\u00a0Date: 2026/11/25 04:30\u2003\r\nHELP\r\n", to=("QTH", "FCMS")))
+        self.env.run()
+        self.assertEqual([subject_of(raw) for _, raw in self.env.outbox()], ["FCMS - HELP"])
+
+    def test_only_ascii_letters_are_upper_cased(self):
+        self.env.deliver(native("LONGS1", "DATE: 2026/11/25 04:30\r\n\u017fPEED: 1\r\n", to=("QTH", "FCMS")))
+        self.env.run()
+        self.assertEqual(self.env.outbox(), [self.rejected_reply("LONGS1", "Line 2: ?PEED: 1 (invalid characters)")])
+
+    def test_service_verbs_named_like_keys(self):
+        config = dataclasses.replace(self.env.config, services=(
+            ServiceConfig(verb="DATE", handler="test", description="a service named DATE", options={}),))
+        robot = self.env.robot(config=config)
+        self.env.deliver(native("VERB1", "DATE\r\nDATE :x\r\nDATE 1\r\nDATE: 2026/11/25 04:30\r\n",
+                                to=("QTH", "FCMS")))
+        robot.run_once()  # dispatch only
+        items = [(row["seq"], row["kind"], json.loads(row["request_json"])) for row in self.env.items("VERB1")]
+        self.assertEqual(items, [
+            (1, "command", {"kind": "service", "value": "DATE", "arguments": "", "choice": None}),
+            (2, "command", {"kind": "service", "value": "DATE", "arguments": "1", "choice": None}),
+        ])
+        # "DATE :x" and "DATE: 2026/11/25 04:30" are report lines: a duplicate key for the QTH layer.
+        self.assertEqual([subject_of(raw) for _, raw in self.env.outbox()],
+                         ["QTH - position report: duplicate key"])
 
 
 # ---------------------------------------------------------------------------
@@ -821,13 +941,14 @@ class PositionForTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.lookup("N0CALL", datetime(2026, 11, 25, 4, 33))
 
-    def test_reads_only(self):
+    def test_runs_exactly_one_select(self):
         con = self.env.db()
         try:
-            before = con.total_changes
-            robot_module.position_for(con, "N0CALL", T0 + RETENTION + DAY)
-            robot_module.position_for(con, "N0CALL", T0)
-            self.assertEqual(con.total_changes, before)
+            for now in (T0, T0 + RETENTION + DAY):
+                with self.subTest(now=now):
+                    self.assertEqual(traced(con, lambda: robot_module.position_for(con, "N0CALL", now)),
+                                     ["SELECT"])
+            self.assertEqual(traced(con, lambda: robot_module.position_for(con, "N2NONE", T0)), ["SELECT"])
             self.assertFalse(con.in_transaction)
         finally:
             con.close()
@@ -866,11 +987,13 @@ class PruneFunctionTests(unittest.TestCase):
         with self.env.db() as con:
             self.assertEqual(robot_module.prune_positions(con, T0), 0)
 
-    def test_does_not_commit(self):
+    def test_runs_exactly_one_delete(self):
         con = self.env.db()
         try:
             con.execute("BEGIN IMMEDIATE")
-            self.assertEqual(robot_module.prune_positions(con, T0), 2)
+            result = []
+            self.assertEqual(traced(con, lambda: result.append(robot_module.prune_positions(con, T0))), ["DELETE"])
+            self.assertEqual(result, [2])
             self.assertTrue(con.in_transaction)
             con.execute("ROLLBACK")
         finally:
@@ -1378,6 +1501,187 @@ class HostileTests(unittest.TestCase):
                              b"COMMENT: caf\xe9\r\n"))
         self.env.run()
         self.assertEqual([row[3] for row in positions(self.env)], ["CP1"])
+
+
+# ---------------------------------------------------------------------------
+# Review additions: QTH cap, prune timing, parser reasons, boundaries
+# ---------------------------------------------------------------------------
+
+class QthCapTests(unittest.TestCase):
+    def deliver_sixty(self, env):
+        for number in range(60):
+            env.deliver(qth(f"CAP{number:02d}", report("2026/11/25 04:30")))
+            env.clock.advance(1)
+
+    def test_constant(self):
+        self.assertEqual(robot_module.QTH_PER_HOUR, 60)
+
+    def test_sixtieth_is_stored_sixty_first_is_limited(self):
+        env = RobotEnv(self)
+        self.deliver_sixty(env)
+        env.deliver(qth("CAP60", report("2026/11/25 04:31", LAT_B, LON_B)))
+        env.run()
+        self.assertEqual([env.inbox(f"CAP{n:02d}")["state"] for n in range(60)], ["done"] * 60)
+        self.assertEqual((env.inbox("CAP60")["state"], env.inbox("CAP60")["reason"]), ("ignored", "limited"))
+        self.assertEqual(positions(env), [row_for("N0CALL", "2026-11-25T04:30:00.000000Z",
+                                                  "2026-11-25T04:33:59.000000Z", "CAP59", A)])
+        self.assertEqual(env.outbox(), [])
+
+    def test_sixty_first_invalid_report_gets_no_reply(self):
+        env = RobotEnv(self)
+        self.deliver_sixty(env)
+        env.deliver(qth("CAP60", report(lon=None)))
+        env.run()
+        self.assertEqual((env.inbox("CAP60")["state"], env.inbox("CAP60")["reason"]), ("ignored", "limited"))
+        self.assertEqual(env.outbox(), [])
+
+    def test_window_rolls(self):
+        env = RobotEnv(self)
+        self.deliver_sixty(env)
+        env.deliver(qth("CAP60", report("2026/11/25 04:31")))
+        env.clock.now = T0 + timedelta(seconds=3660)  # CAP00 to CAP59 and CAP60 are all an hour old or more
+        env.deliver(qth("CAP61", report("2026/11/25 05:30", LAT_B, LON_B)))
+        env.run()
+        self.assertEqual(env.inbox("CAP61")["state"], "done")
+        self.assertEqual([row[3] for row in positions(env)], ["CAP61"])
+
+    def test_other_requests_do_not_count_toward_the_cap(self):
+        env = env_with(self, "[limits]\nrequests_per_hour = 1000")
+        for number in range(5):
+            env.deliver(native(f"REQ{number}", "HELP"))
+        self.deliver_sixty(env)
+        env.deliver(native("BOTH1", report("2026/11/25 04:31", LAT_B, LON_B), to=("QTH", "FCMS")))
+        env.run()
+        self.assertEqual(env.inbox("CAP59")["state"], "done")
+        self.assertEqual(env.inbox("BOTH1")["state"], "done")
+        self.assertEqual([row[3] for row in positions(env)], ["BOTH1"])
+
+
+class PruneTimingTests(unittest.TestCase):
+    def setUp(self):
+        self.env = RobotEnv(self)
+
+    def recording_fault(self, crash_at):
+        seen = []
+
+        def fault(name):
+            seen.append(name)
+            if name == crash_at and seen.count(name) == 1:
+                raise Crash(name)
+        return fault, seen
+
+    def test_crash_at_prune_after_does_not_prune_again_within_the_hour(self):
+        fault, seen = self.recording_fault("prune.after")
+        robot = self.env.robot(fault=fault)
+        with self.assertRaises(Crash):
+            robot.run_once()
+        insert_position(self.env, "N1TEST", T0 - RETENTION - DAY)
+        del seen[:]
+        self.env.clock.now = T0 + timedelta(hours=1) - MICRO
+        robot.run_once()
+        self.assertEqual([name for name in seen if name.startswith("prune.")], [])
+        self.assertEqual(len(positions(self.env)), 1)
+        self.env.clock.now = T0 + timedelta(hours=1)
+        robot.run_once()
+        self.assertEqual(positions(self.env), [])
+
+    def test_crash_at_prune_before_stays_due(self):
+        insert_position(self.env, "N1TEST", T0 - RETENTION - DAY)
+        fault, seen = self.recording_fault("prune.before")
+        robot = self.env.robot(fault=fault)
+        with self.assertRaises(Crash):
+            robot.run_once()
+        self.assertEqual(len(positions(self.env)), 1)
+        robot.run_once()  # same object, same instant
+        self.assertEqual(seen.count("prune.before"), 2)
+        self.assertEqual(positions(self.env), [])
+
+    def test_clock_moving_back_more_than_an_hour_makes_prune_due(self):
+        robot = self.env.robot()
+        robot.run_once()  # prune at T0; next at T0 + 1 h
+        insert_position(self.env, "N1TEST", T0 - RETENTION - DAY)
+        robot.run_once()  # same instant: not due
+        self.assertEqual(len(positions(self.env)), 1)
+        self.env.clock.now = T0 - timedelta(minutes=30)  # next prune is 1 h 30 min ahead
+        robot.run_once()
+        self.assertEqual(positions(self.env), [])
+
+    def test_clock_moving_back_exactly_to_the_last_prune_is_not_due(self):
+        robot = self.env.robot()
+        self.env.clock.advance(60)
+        robot.run_once()  # prune at T0 + 1 min; next at T0 + 1 h 1 min
+        insert_position(self.env, "N1TEST", T0 - RETENTION - DAY)
+        self.env.clock.now = T0 + timedelta(minutes=1)
+        robot.run_once()  # exactly one hour before the next prune
+        self.assertEqual(len(positions(self.env)), 1)
+        self.env.clock.now = T0 + timedelta(minutes=1) - MICRO
+        robot.run_once()  # more than one hour before it
+        self.assertEqual(positions(self.env), [])
+
+
+class ParserReasonTests(unittest.TestCase):
+    def test_unknown_reason_is_invalid_body(self):
+        env = RobotEnv(self)
+        env.deliver(qth("ODD1", report()))
+        with patch.object(inquiry, "parse_position_report", side_effect=PositionReportError("SECRET 77-17")):
+            with self.assertLogs("federated_cms.robot", level="DEBUG") as logs:
+                env.run()
+        self.assertEqual(env.outbox(), [(reply_mid(SALT, "N0CALL", "ODD1", 0, 4), qth_error_raw("ODD1", "invalid body"))])
+        for _, raw in env.all_out():
+            self.assertNotIn(b"SECRET", raw)
+            self.assertNotIn(b"77-17", raw)
+        output = "\n".join(logs.output)
+        self.assertNotIn("SECRET", output)
+        self.assertNotIn("77-17", output)
+        self.assertEqual(matching(log_events(logs), "position", "mid=ODD1", "outcome=invalid", "reason=invalid_body"),
+                         ["INFO"])
+        self.assertEqual(positions(env), [])
+
+    def test_known_reasons_pass_through(self):
+        for reason in REASONS[:-1]:
+            with self.subTest(reason=reason):
+                env = RobotEnv(self)
+                env.deliver(qth("ODD2", report()))
+                with patch.object(inquiry, "parse_position_report", side_effect=PositionReportError(reason)):
+                    env.run()
+                self.assertEqual(env.outbox()[0][1], qth_error_raw("ODD2", reason))
+
+
+class BoundaryTests(unittest.TestCase):
+    def setUp(self):
+        self.env = RobotEnv(self)
+
+    def test_received_with_seconds_and_date_just_over_an_hour(self):
+        self.env.clock.advance(30)  # received 04:33:30
+        self.env.deliver(qth("SEC1", report("2026/11/25 05:34")))
+        self.env.run()
+        self.assertEqual(self.env.outbox()[0][1], qth_error_raw("SEC1", "date in the future"))
+        self.assertEqual(positions(self.env), [])
+
+    def test_received_one_microsecond_after_the_cutoff_is_stored(self):
+        self.env.deliver(qth("EDGE1", report()))
+        self.env.clock.now = T0 + RETENTION - MICRO  # received_at is cutoff + 1 microsecond
+        self.env.run()
+        self.assertEqual([row[3] for row in positions(self.env)], ["EDGE1"])
+
+    def test_x_location_never_reaches_a_robot_table(self):
+        self.env.deliver(qth("XLOC1", report("2026/11/25 04:30", LAT_B, LON_B),
+                             extra=("X-Location: 55.555555N, 66.666666W (Grid square)",)))
+        self.env.run()
+        self.assertEqual(positions(self.env), [row_for("N0CALL", "2026-11-25T04:30:00.000000Z",
+                                                       "2026-11-25T04:33:00.000000Z", "XLOC1", B)])
+        tables = [row["name"] for row in self.env.query(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'robot_%'")]
+        self.assertIn("robot_positions", tables)
+        for table in tables:
+            for row in self.env.query(f'SELECT * FROM "{table}"'):
+                for value in tuple(row):
+                    if isinstance(value, str):
+                        self.assertNotIn("55.55", value, table)
+                        self.assertNotIn("66.66", value, table)
+                    elif isinstance(value, float):
+                        self.assertFalse(abs(abs(value) - 55.555555) < 0.01 or abs(abs(value) - 66.666666) < 0.01,
+                                         table)
 
 
 if __name__ == "__main__":
