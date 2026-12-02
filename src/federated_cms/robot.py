@@ -3,7 +3,7 @@
 from __future__ import annotations
 import argparse
 import base64
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -44,7 +44,26 @@ CREATE INDEX IF NOT EXISTS robot_replies_account_time ON robot_replies(account, 
 CREATE INDEX IF NOT EXISTS robot_replies_mid ON robot_replies(reply_mid);
 CREATE TABLE IF NOT EXISTS robot_counters (day TEXT NOT NULL, name TEXT NOT NULL, value INTEGER
 NOT NULL, PRIMARY KEY (day, name));
+CREATE TABLE IF NOT EXISTS robot_positions (
+account TEXT PRIMARY KEY, reported_at TEXT NOT NULL, received_at TEXT NOT NULL,
+mid TEXT NOT NULL, latitude REAL NOT NULL, longitude REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS robot_positions_received ON robot_positions(received_at);
 """
+
+POSITION_RETENTION = timedelta(days=90)
+POSITION_FUTURE_LIMIT = timedelta(minutes=60)
+PRUNE_INTERVAL = timedelta(hours=1)
+QTH_PER_HOUR = 60
+
+
+@dataclass(frozen=True)
+class Position:
+    """A retained position and its report and receipt times."""
+
+    latitude: float
+    longitude: float
+    reported_at: datetime
+    received_at: datetime
 
 
 def initialize_schema(con):
@@ -54,7 +73,51 @@ def initialize_schema(con):
 
 def stamp(value):
     """Handle stamp."""
-    return value.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
+    value = value.astimezone(timezone.utc)
+    return f'{value.year:04d}' + value.strftime('-%m-%dT%H:%M:%S.%fZ')
+
+
+def position_for(con, account, now):
+    """Read an account's position if it has not expired."""
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError('naive time')
+    row = con.execute(
+        'SELECT latitude,longitude,reported_at,received_at FROM robot_positions WHERE account=?',
+        (account,),
+    ).fetchone()
+    if row is None or row[3] <= stamp(now - POSITION_RETENTION):
+        return None
+    return Position(
+        row[0], row[1], datetime.fromisoformat(row[2].replace('Z', '+00:00')),
+        datetime.fromisoformat(row[3].replace('Z', '+00:00')),
+    )
+
+
+def prune_positions(con, now):
+    """Delete expired positions in the caller's transaction."""
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError('naive time')
+    return con.execute(
+        'DELETE FROM robot_positions WHERE received_at <= ?', (stamp(now - POSITION_RETENTION),)
+    ).rowcount
+
+
+def _blank_report_lines(body):
+    """Blank position fields while preserving their line endings."""
+    parts = re.split(r'(\r\n|\r|\n)', body)
+    blanked = False
+    for index in range(0, len(parts), 2):
+        line = parts[index]
+        if index == 0:
+            line = line.removeprefix('\ufeff')
+        key, sep, _ = line.partition(':')
+        key = key.strip().translate(
+            str.maketrans('abcdefghijklmnopqrstuvwxyz', 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')
+        )
+        if sep and key in {'DATE', 'LATITUDE', 'LONGITUDE', 'SPEED', 'COURSE', 'COMMENT'}:
+            parts[index] = ''
+            blanked = True
+    return ''.join(parts), blanked
 
 
 def classify(raw, *, service_address):
@@ -193,6 +256,7 @@ class Robot:
             lease_seconds,
             fault,
         )
+        self._next_prune = None
         try:
             with store._connect() as con:
                 initialize_schema(con)
@@ -270,6 +334,22 @@ class Robot:
     def run_once(self):
         """Claim and process at most one inbox row or item."""
         try:
+            current = self.clock()
+            if (
+                self._next_prune is None or current >= self._next_prune
+                or current < self._next_prune - PRUNE_INTERVAL
+            ):
+                self._fault('prune.before')
+                with self.store._connect() as con:
+                    con.execute('BEGIN IMMEDIATE')
+                    now = self.clock()
+                    deleted = prune_positions(con, now)
+                    self._fault('prune.inside')
+                    con.execute('COMMIT')
+                self._next_prune = now + PRUNE_INTERVAL
+                self._fault('prune.after')
+                if deleted:
+                    log.info('event=prune deleted=%s', deleted)
             claim = self._claim(False)
             if claim is not None:
                 if claim[0] is not None:
@@ -342,7 +422,7 @@ class Robot:
             lines.append(f'...and {len(rejected) - 20} more.')
         return lines + [''] + (self._help() if native else [self._takes()])
 
-    def _parse(self, raw, addresses):
+    def _parse(self, raw, addresses, received_at):
         """Handle parse."""
         headers = b2_message.message_headers(raw)
         values = {}
@@ -368,6 +448,39 @@ class Robot:
         error = False
         a = self.config.service_address
         services = frozenset(s.verb for s in self.config.services) | {'HELP'}
+        report = None
+        qth_error = None
+        blanked = False
+        if 'QTH' in addresses:
+            try:
+                if body is None:
+                    raise inquiry.PositionReportError('invalid body')
+                report = inquiry.parse_position_report(body)
+            except inquiry.PositionReportError as exc:
+                allowed = {
+                    'body too large', 'invalid body', 'duplicate key', 'invalid date',
+                    'coordinates must be paired', 'invalid coordinate', 'invalid speed',
+                    'invalid course', 'comment too long',
+                }
+                qth_error = str(exc) if str(exc) in allowed else 'invalid body'
+            else:
+                received = datetime.fromisoformat(received_at.replace('Z', '+00:00'))
+                if report.date > received + POSITION_FUTURE_LIMIT:
+                    qth_error = 'date in the future'
+            if qth_error:
+                report = None
+                error = True
+                replies.append(
+                    (4, make_subject('QTH', 'position report', qth_error), [
+                        f'Your position report could not be read: {qth_error}.',
+                        '',
+                        'QTH takes position reports with a DATE line in UTC and LATITUDE '
+                        'and LONGITUDE lines.',
+                        f'Send commands to {a}.',
+                    ])
+                )
+            if body is not None:
+                body, blanked = _blank_report_lines(body)
         for native in (False, True):
             if (a if native else 'INQUIRY') not in addresses:
                 continue
@@ -383,6 +496,8 @@ class Robot:
                 )
             except inquiry.InquiryError as exc:
                 reason = str(exc)
+                if not native and blanked and reason == 'empty request':
+                    continue
                 error = True
                 if native:
                     replies.append(
@@ -420,7 +535,7 @@ class Robot:
                     )
                 )
             selected = list(request.items)
-            if native and not selected and not request.rejected:
+            if native and not selected and not request.rejected and not blanked:
                 selected = [inquiry.InquiryItem('service', 'HELP')]
             if not native:
                 commands = [x for x in selected if x.kind == 'service']
@@ -444,7 +559,7 @@ class Robot:
                         (2, make_subject('INQUIRY', 'REQUEST', 'send commands to ' + a), lines)
                     )
             items.extend(selected)
-        return local, values, items, replies, error
+        return local, values, items, replies, error, report, qth_error
 
     def _prepare_reply(self, row, seq, part, subject, lines):
         """Construct a reply before opening its deposit transaction."""
@@ -504,9 +619,11 @@ class Robot:
         items = []
         replies = []
         error = False
+        report = None
+        qth_error = None
         if msg:
-            local, values, items, replies, error = self._parse(
-                bytes(msg[0]), set(row['addresses'].split(','))
+            local, values, items, replies, error, report, qth_error = self._parse(
+                bytes(msg[0]), set(row['addresses'].split(',')), row['received_at']
             )
         prepared_replies = [
             self._prepare_reply(row, 0, part, subject, lines)
@@ -553,12 +670,15 @@ class Robot:
                 reason = 'auto_submitted'
             elif account in self.config.blocked:
                 reason = 'blocked'
-            elif not set(row['addresses'].split(',')) & {'INQUIRY', self.config.service_address}:
+            elif not set(row['addresses'].split(',')) & {
+                'QTH', 'INQUIRY', self.config.service_address
+            }:
                 reason = 'unsupported'
             elif (
                 con.execute(
                     'SELECT COUNT(*) FROM robot_inbox WHERE account=? AND '
-                    'received_at>? AND (received_at<? OR (received_at=? AND rowid<=?))',
+                    'received_at>? AND (received_at<? OR (received_at=? AND rowid<=?)) '
+                    + ('AND addresses=?' if row['addresses'] == 'QTH' else 'AND addresses!=?'),
                     (
                         account,
                         stamp(
@@ -568,9 +688,10 @@ class Robot:
                         row['received_at'],
                         row['received_at'],
                         row['rid'],
+                        'QTH',
                     ),
                 ).fetchone()[0]
-                > limits.requests_per_hour
+                > (QTH_PER_HOUR if row['addresses'] == 'QTH' else limits.requests_per_hour)
             ):
                 reason = 'limited'
             elif (
@@ -595,6 +716,32 @@ class Robot:
             else:
                 state = 'done'
                 reason = 'parse_error' if error else None
+                position_outcome = None
+                if 'QTH' in row['addresses'].split(','):
+                    if qth_error:
+                        position_outcome = 'invalid'
+                    elif report.latitude is None:
+                        position_outcome = 'no_coordinates'
+                    elif row['received_at'] <= stamp(now - POSITION_RETENTION):
+                        position_outcome = 'expired'
+                    else:
+                        changed = con.execute(
+                            'INSERT INTO robot_positions '
+                            '(account,reported_at,received_at,mid,latitude,longitude) '
+                            'VALUES (?,?,?,?,?,?) ON CONFLICT(account) DO UPDATE SET '
+                            'reported_at=excluded.reported_at,received_at=excluded.received_at, '
+                            'mid=excluded.mid,latitude=excluded.latitude, '
+                            'longitude=excluded.longitude '
+                            'WHERE robot_positions.received_at <= ? OR '
+                            '(excluded.reported_at,excluded.received_at,excluded.mid) >= '
+                            '(robot_positions.reported_at,robot_positions.received_at,'
+                            'robot_positions.mid)',
+                            (
+                                account, stamp(report.date), row['received_at'], row['mid'],
+                                report.latitude, report.longitude, stamp(now - POSITION_RETENTION),
+                            ),
+                        ).rowcount
+                        position_outcome = 'stored' if changed else 'older'
                 for seq, item in enumerate(items, 1):
                     kind = {
                         'update_catalog': 'list',
@@ -625,6 +772,17 @@ class Robot:
             self._fault('dispatch.inside')
             con.execute('COMMIT')
         self._fault('dispatch.after')
+        if state == 'done' and position_outcome is not None:
+            if qth_error:
+                log.info(
+                    'event=position account=%s mid=%s outcome=invalid reason=%s',
+                    account, row['mid'], qth_error.replace(' ', '_'),
+                )
+            else:
+                log.info(
+                    'event=position account=%s mid=%s outcome=%s',
+                    account, row['mid'], position_outcome,
+                )
         log.info(
             'event=dispatch account=%s mid=%s outcome=%s', account, row['mid'], reason or state
         )
