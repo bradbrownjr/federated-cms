@@ -208,7 +208,7 @@ class HookTests(unittest.TestCase):
         names = {row["name"] for row in self.env.query("SELECT name FROM sqlite_master WHERE type='table'")}
         for table in ("robot_meta", "robot_inbox", "robot_items", "robot_replies", "robot_counters"):
             self.assertIn(table, names)
-        for table in ("robot_menus", "robot_notices", "fetch_cache", "fetch_tasks"):  # robot_positions: slice 2
+        for table in ("robot_menus", "robot_notices"):  # robot_positions: slice 2; fetch tables: slice 3
             self.assertNotIn(table, names)
         columns = {row["name"] for row in self.env.query("PRAGMA table_info(robot_items)")}
         self.assertIn("attempts", columns)
@@ -545,6 +545,10 @@ class HappyPathTests(unittest.TestCase):
         self.assertEqual(self.env.items(M1)[0]["state"], "done")
 
     def test_url_not_available(self):
+        # With url_items off; slice 3 fetches URL items otherwise (docs/INQUIRY-ROBOT-SLICE3.md).
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.env = RobotEnv(self, copy_basic(Path(temp.name), "[robot]\nurl_items = false"))
         mid, raw = self.one_reply("https://example.org/a;b=1\r\n")
         self.assertEqual(raw, expected_raw(mid_for(1), "INQUIRY - https://example.org/a;b=1: not available",
                                            body_text("This node does not fetch web pages.")))
@@ -1537,6 +1541,10 @@ class HostileTests(unittest.TestCase):
         self.assertIn(f"No service {argument} on this node.".encode(), raw)
 
     def test_long_url_subject(self):
+        # With url_items off; slice 3 fetches URL items otherwise (docs/INQUIRY-ROBOT-SLICE3.md).
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.env = RobotEnv(self, copy_basic(Path(temp.name), "[robot]\nurl_items = false"))
         url = "https://example.org/" + "p" * 300
         self.env.deliver(message("LONG3", url))
         self.env.run()

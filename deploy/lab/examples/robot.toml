@@ -3,9 +3,14 @@
 [node]
 name = "N0CALL-10"          # this node's callsign
 service_address = "FCMS"    # where users send native commands
+# contact = "sysop@example.org"  # required for url_items and url: entries;
+#                                # sent in the fetcher's User-Agent
 
 [robot]
-url_items = false           # web pages need the fetcher, which comes in a later slice
+url_items = false           # true lets users request web pages; needs node.contact
 
 [catalog]
 file = "catalog.tsv"
+# A url: target in catalog.tsv is shown to every user who asks for it (in
+# reply subjects and on the Source: line) and sent to the remote server.
+# Never put credentials in one: no tokens or keys in the path or query.

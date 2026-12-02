@@ -356,7 +356,6 @@ class RefusalTests(ConfigCase):
             (b"OK1\t" + b"C" * 33 + b"\ttext:files/ok.txt\tEntry\n", "invalid category"),
             (b"OK1\tCAT\ttext:files/ok.txt\t\n", "invalid description"),
             (b"OK1\tCAT\ttext:files/ok.txt\t" + b"d" * 81 + b"\n", "invalid description"),
-            (b"OK1\tCAT\turl:https://example.org/x.txt\tEntry\n", "unsupported target"),
             (b"OK1\tCAT\tcmd:HELP\tEntry\n", "unsupported target"),
             (b"OK1\tCAT\tfile:files/ok.txt\tEntry\n", "invalid target"),
             (b"OK1\tCAT\ttext:\tEntry\n", "invalid target"),
@@ -449,7 +448,7 @@ class RefusalTests(ConfigCase):
         problems = self.problems(
             '[node]\nname = "bad"\n[robot]\nmenu_expiry_days = 0\nfoo = 1\n[limits]\nbytes_per_day = 0\n'
             + CATALOG_TOML,
-            "OK1\tCAT\ttext:files/ok.txt\tEntry\nbad\tCAT\ttext:files/ok.txt\tEntry\nOK2\tCAT\turl:x\tEntry\n")
+            "OK1\tCAT\ttext:files/ok.txt\tEntry\nbad\tCAT\ttext:files/ok.txt\tEntry\nOK2\tCAT\tcmd:x\tEntry\n")
         self.assertEqual(problems, {
             "node.name: invalid value", "node.contact: required", "robot.menu_expiry_days: out of range",
             "robot.foo: unknown key", "limits.bytes_per_day: out of range",

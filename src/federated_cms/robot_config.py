@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Mapping
 
 from .inquiry import check_service_address
+from . import fetch
 
 HANDLERS = {}
 CALL = re.compile(r'[A-Z0-9]{1,6}(?:-[0-9]{1,2})?\Z')
@@ -68,6 +69,8 @@ class RobotConfig:
     node_bytes_per_day: int = 5_000_000
     catalog: tuple[CatalogEntry, ...] = ()
     services: tuple[ServiceConfig, ...] = ()
+    cache_max_bytes: int = 200_000_000
+    prefetch_minutes: int = 0
 
     def limits_for(self, account: str) -> Limits:
         """Return the account override, if present."""
@@ -134,8 +137,15 @@ def _catalog(root, name, reserved, problems):
                     reason = 'invalid category'
                 elif not 1 <= len(description) <= 80:
                     reason = 'invalid description'
-                elif target.startswith(('url:', 'cmd:')):
+                elif target.startswith('cmd:'):
                     reason = 'unsupported target'
+                elif target.startswith('url:'):
+                    try:
+                        fetch.normalize_url(target[4:])
+                    except fetch.FetchURLError:
+                        reason = 'invalid URL'
+                    else:
+                        entries.append(CatalogEntry(ident, category, target, description, ''))
                 elif not target.startswith('text:') or not target[5:]:
                     reason = 'invalid target'
                 else:
@@ -278,10 +288,12 @@ def load_config(path: str | Path) -> RobotConfig:
         'url_items': True,
         'deny_networks': (),
         'blocked': frozenset(),
+        'cache_max_bytes': 200_000_000,
     }
     if robot is not None:
         unknown(robot, 'robot.', set(opts))
         for key, lo, hi in [
+            ('cache_max_bytes', 2_000_000, 100_000_000_000),
             ('menu_expiry_days', 1, 90),
             ('max_wait_minutes', 1, 10080),
             ('same_session_wait_seconds', 0, 10),
@@ -306,8 +318,6 @@ def load_config(path: str | Path) -> RobotConfig:
                 except ValueError:
                     problem(f'robot.{key}[{i}]', 'invalid value')
             opts[key] = tuple(val) if key == 'deny_networks' else frozenset(val)
-    if node is not None and opts['url_items'] and 'contact' not in node:
-        problem('node.contact', 'required')
     names = {f.name for f in fields(Limits)}
     defaults = Limits()
     limits = defaults
@@ -375,11 +385,20 @@ def load_config(path: str | Path) -> RobotConfig:
                 problem(prefix + 'description', 'invalid value')
             services.append(ServiceConfig(verb, handler, desc, options or {}))
     catalog = ()
+    prefetch = 0
     if cat is not None:
-        unknown(cat, 'catalog.', {'file'})
+        unknown(cat, 'catalog.', {'file', 'prefetch_minutes'})
+        prefetch = integer(cat, 'prefetch_minutes', 'catalog.', 0, 0, 10080)
+        if 0 < prefetch < 15:
+            problem('catalog.prefetch_minutes', 'out of range')
+            prefetch = 0
         filename = string(cat, 'file', 'catalog.', required='catalog' in doc)
         if filename is not None:
             catalog = _catalog(root, filename, reserved, problems)
+    if node is not None and 'contact' not in node and (
+        opts['url_items'] or any(e.target.startswith('url:') for e in catalog)
+    ):
+        problem('node.contact', 'required')
     if problems:
         raise ConfigError(problems)
     return RobotConfig(
@@ -394,4 +413,5 @@ def load_config(path: str | Path) -> RobotConfig:
         node_bytes_per_day=node_bytes,
         catalog=catalog,
         services=tuple(services),
+        prefetch_minutes=prefetch,
     )

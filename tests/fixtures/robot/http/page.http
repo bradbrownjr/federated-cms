@@ -1,0 +1,16 @@
+HTTP/1.1 200 OK
+Content-Type: text/html; charset=utf-8
+Content-Length: 456
+Connection: close
+
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Field Day notes</title>
+<script>var hidden = "SCRIPTTEXT";</script><style>p { color: red }</style></head>
+<body><nav><a href="/">Home</a> <a href="/club">Club</a></nav>
+<main>
+<h1>Field Day notes</h1>
+<p>Set up at 18:00 UTC. Bring the 20 m dipole and a café thermos.</p>
+<ul><li>Logging laptop</li><li>Spare coax</li></ul>
+</main>
+<footer>Synthetic page for tests</footer>
+</body></html>

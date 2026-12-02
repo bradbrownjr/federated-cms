@@ -5,6 +5,9 @@
 Slice 2 ([INQUIRY-ROBOT-SLICE2.md](INQUIRY-ROBOT-SLICE2.md)) processes `QTH`
 mail and changes dispatch rules 5, 8, 9 and 10 and the start of `run_once`;
 where the two differ, slice 2 wins.
+Slice 3 ([INQUIRY-ROBOT-SLICE3.md](INQUIRY-ROBOT-SLICE3.md)) fetches URL
+items and `url:` targets, gives items a deadline and adds the janitor;
+where they differ, slice 3 wins.
 
 This is the exact behaviour of slice 1 of the robot designed in
 `docs/INQUIRY-ROBOT.md` (PR #24, with the native service address of PR #33):
