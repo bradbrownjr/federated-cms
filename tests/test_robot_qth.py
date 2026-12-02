@@ -1563,10 +1563,12 @@ class PruneTimingTests(unittest.TestCase):
 
     def recording_fault(self, crash_at):
         seen = []
+        state = {"crashed": False}
 
         def fault(name):
             seen.append(name)
-            if name == crash_at and seen.count(name) == 1:
+            if name == crash_at and not state["crashed"]:
+                state["crashed"] = True
                 raise Crash(name)
         return fault, seen
 
@@ -1627,7 +1629,7 @@ class ParserReasonTests(unittest.TestCase):
             with self.assertLogs("federated_cms.robot", level="DEBUG") as logs:
                 env.run()
         self.assertEqual(env.outbox(), [(reply_mid(SALT, "N0CALL", "ODD1", 0, 4), qth_error_raw("ODD1", "invalid body"))])
-        for _, raw in env.all_out():
+        for _, _, raw in env.all_out():
             self.assertNotIn(b"SECRET", raw)
             self.assertNotIn(b"77-17", raw)
         output = "\n".join(logs.output)
