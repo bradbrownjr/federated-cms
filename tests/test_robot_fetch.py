@@ -389,7 +389,7 @@ class CacheCapTests(unittest.TestCase):
         env = self.env()
         with env.db() as con:  # both old rows look more recently used than the new one
             con.execute("UPDATE fetch_cache SET last_used_at = ?", (stamp(T0 + HOUR),))
-            con.execute("UPDATE fetch_cache SET bytes = 1_000_000, content = ?", (b"y" * 1_000_000,))
+            con.execute("UPDATE fetch_cache SET bytes = 1000000, content = ?", (b"y" * 1_000_000,))
         env.fake.add(PAGE, ok(PAGE, b"p" * 100))
         env.worker().run_once()
         self.assertEqual(sorted(c["url"] for c in env.cache()), ["https://b.example.org/", PAGE])
@@ -397,7 +397,7 @@ class CacheCapTests(unittest.TestCase):
     def test_non_text_results_take_no_space(self):
         env = self.env()
         with env.db() as con:
-            con.execute("UPDATE fetch_cache SET bytes = 1_000_000, content = ?", (b"y" * 1_000_000,))
+            con.execute("UPDATE fetch_cache SET bytes = 1000000, content = ?", (b"y" * 1_000_000,))
         env.fake.add(PAGE, result(PAGE, 200, {"Content-Type": "image/gif"}, b"G" * 100_000))
         env.worker().run_once()
         self.assertEqual(len(env.cache()), 3)  # 2,000,000 bytes plus an empty image row
