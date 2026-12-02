@@ -17,6 +17,12 @@ code imports, installs changed unit files, restarts `fcms-b2f`, and goes
 back to the previous commit if the server does not start. Without
 GitHub, the node keeps running the code it has.
 
+The services run Python from `~/.local/share/fcms-lab/venv`, which
+`venv.sh` creates and fills with the dependencies in `pyproject.toml`
+(install and every update run it). A dependency that is already
+installed needs no network; a new one needs PyPI, and without it the
+update fails its checks and the node stays on its current commit.
+
 ## Install
 
 ```sh

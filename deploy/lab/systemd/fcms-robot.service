@@ -6,7 +6,7 @@ After=fcms-b2f.service
 Type=simple
 Environment=PYTHONPATH=%h/.local/share/fcms-lab/federated-cms/src
 WorkingDirectory=%h/.local/share/fcms-lab
-ExecStart=/usr/bin/python3 -m federated_cms.robot run --config %h/.local/share/fcms-lab/robot.toml --database %h/.local/share/fcms-lab/fcms-b2f-lab.sqlite3
+ExecStart=%h/.local/share/fcms-lab/venv/bin/python -m federated_cms.robot run --config %h/.local/share/fcms-lab/robot.toml --database %h/.local/share/fcms-lab/fcms-b2f-lab.sqlite3
 Restart=on-failure
 RestartSec=10
 # Workers stop after their current fetch (about 30 s); systemd kills after this.

@@ -43,7 +43,8 @@ main() {
     fi
 
     git checkout --quiet --detach "$new"
-    if ! { install_kissterm "$kiss" && check_imports "$repo" "$kiss"; }; then
+    if ! { install_kissterm "$kiss" && "$repo/deploy/lab/venv.sh" "$repo" "$home/venv" &&
+            check_imports "$repo" "$kiss"; }; then
         log "update to ${new:0:7} failed its checks; back to ${old:0:7}"
         git checkout --quiet --detach "$old"
         install_kissterm "$kiss" || true
@@ -114,8 +115,9 @@ install_kissterm() {
 }
 
 check_imports() {
-    PYTHONPATH="$1/src:$2" python3 -c 'import federated_cms.b2f, federated_cms.kiss_lab, federated_cms.robot' &&
-        PYTHONPATH="$1/src" python3 -m federated_cms.robot check --config "$FCMS_HOME_DIR/robot.toml" >/dev/null
+    local python="$FCMS_HOME_DIR/venv/bin/python"
+    PYTHONPATH="$1/src:$2" "$python" -c 'import federated_cms.b2f, federated_cms.kiss_lab, federated_cms.robot' &&
+        PYTHONPATH="$1/src" "$python" -m federated_cms.robot check --config "$FCMS_HOME_DIR/robot.toml" >/dev/null
 }
 
 # Copy the unit files when they differ from the installed ones.

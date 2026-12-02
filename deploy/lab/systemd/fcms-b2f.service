@@ -7,7 +7,7 @@ Type=simple
 EnvironmentFile=%h/.local/share/fcms-lab/lab.env
 Environment=PYTHONPATH=%h/.local/share/fcms-lab/federated-cms/src
 WorkingDirectory=%h/.local/share/fcms-lab
-ExecStart=/usr/bin/python3 -m federated_cms.b2f --port ${FCMS_B2F_PORT} --lab-account ${FCMS_LAB_ACCOUNT} --password-file %h/.local/share/fcms-lab/lab-password.txt --database %h/.local/share/fcms-lab/fcms-b2f-lab.sqlite3
+ExecStart=%h/.local/share/fcms-lab/venv/bin/python -m federated_cms.b2f --port ${FCMS_B2F_PORT} --lab-account ${FCMS_LAB_ACCOUNT} --password-file %h/.local/share/fcms-lab/lab-password.txt --database %h/.local/share/fcms-lab/fcms-b2f-lab.sqlite3
 Restart=on-failure
 RestartSec=5
 
