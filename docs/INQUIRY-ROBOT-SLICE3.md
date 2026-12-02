@@ -276,9 +276,9 @@ lease_until <= now`, **or `state='waiting' AND deadline <= now`**; lowest
 An item is a **fetch item** when it is of kind `url`, or of kind
 `catalog` whose ID is a loaded `url:` entry. Its **label** `<L>` is the
 item's `value` for `url` items (case kept, as slice 1) and the entry's URL
-(the target without `url:`) for catalog entries. Its **host** `<H>` is the
-`host` of its spec (above). Every other item is built as in slices 1
-and 2.
+(the target without `url:`) for catalog entries. Its **host** `<H>` is
+`urlsplit(spec.url).hostname`, the value stored in `fetch_tasks.host`.
+Every other item is built as in slices 1 and 2.
 
 Processing, after `fault("item.build")` and with `now` the clock read just
 after it:
