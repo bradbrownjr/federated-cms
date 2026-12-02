@@ -28,7 +28,7 @@ from federated_cms.robot_config import load_config
 from tests.robot_fetch_helpers import (
     ACCEPT, FakeFetch, FetchEnv, env_with, key_for, log_events, matching, result, stamp, ua_ok,
 )
-from tests.robot_helpers import BASIC, T0, Crash, copy_basic, message
+from tests.robot_helpers import BASIC, T0, Crash, copy_basic, message, subject_of
 
 M1, M2 = "REQ000000001", "REQ000000002"
 MICRO = timedelta(microseconds=1)
@@ -637,6 +637,202 @@ class ScheduleTests(unittest.TestCase):
         env.worker(fault=record, scheduled=[(self.spec, MINUTE), (other, MINUTE)]).run_until_idle()
         self.assertEqual(seen[0], "schedule.inside")
         self.assertEqual(env.fake.urls(), [self.url, other.url])  # equal times: key order
+
+
+# ---------------------------------------------------------------------------
+# Catalog prefetch
+# ---------------------------------------------------------------------------
+
+ZONE = "https://tgftp.nws.noaa.gov/data/forecasts/zone/me/mez023.txt"
+FEED = "https://feeds.example.org/b.txt"
+ZONE_ROW = f"ZONE_YORK\tWX_ME\turl:{ZONE}\tCoastal York zone forecast\n"
+ZONE_DUP = "ZONE_DUP\tWX_ME\turl:https://TGFTP.nws.noaa.gov:443/data/forecasts/zone/me/mez023.txt#top\tSame\n"
+FEED_ROW = f"FEED_B\tFEEDS\turl:{FEED}\tFeed B\n"
+
+
+class PrefetchTests(unittest.TestCase):
+    def env(self, minutes=30, rows=ZONE_ROW + ZONE_DUP + FEED_ROW, extra=""):
+        # The basic fixture ends with its [catalog] table, so the first line belongs to it.
+        return env_with(self, f"prefetch_minutes = {minutes}\n{extra}", rows)
+
+    def load(self, minutes, rows):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        path = copy_basic(Path(temp.name), f"prefetch_minutes = {minutes}")
+        with open(path.parent / "catalog.tsv", "a", encoding="ascii", newline="\n") as handle:
+            handle.write(rows)
+        return load_config(path)
+
+    def worker(self, env, config=None):
+        config = config or env.config
+        return env.worker(config=config, scheduled=robot_module.prefetch_schedule(config))
+
+    def test_schedule_from_config(self):
+        self.assertEqual(robot_module.prefetch_schedule(self.env().config),
+                         ((robot_module.url_spec(ZONE), timedelta(minutes=30)),
+                          (robot_module.url_spec(FEED), timedelta(minutes=30))))  # ZONE_DUP shares ZONE's key
+        self.assertEqual(robot_module.prefetch_schedule(self.env(minutes=0).config), ())
+        self.assertEqual(robot_module.prefetch_schedule(self.load(15, "")), ())  # text entries only
+        self.assertEqual(robot_module.prefetch_schedule(self.load(10080, FEED_ROW)),
+                         ((robot_module.url_spec(FEED), timedelta(minutes=10080)),))
+
+    def test_fetched_at_start_for_no_account(self):
+        env = self.env()
+        env.fake.add(ZONE, "zone-forecast.http").add(FEED, ok(FEED))
+        with self.assertLogs("federated_cms.robot", level="INFO") as logs:
+            self.assertEqual(self.worker(env).run_until_idle(), 2)
+        self.assertEqual(sorted(env.fake.urls()), [FEED, ZONE])
+        self.assertEqual(matching(log_events(logs), "schedule", "inserted=2"), ["INFO"])
+        self.assertEqual(env.tasks(), [])
+        self.assertEqual(sorted(c["url"] for c in env.cache()), [FEED, ZONE])
+        self.assertEqual(len(env.fetch_log()), 2)
+        for table in ("robot_inbox", "robot_items", "robot_replies"):
+            self.assertEqual(env.query(f"SELECT * FROM {table}"), [])
+        self.assertFalse(self.worker(env).run_once())
+
+    def test_prefetched_copy_answers_without_a_fetch(self):
+        env = self.env(extra="[limits.accounts.N0CALL]\nmessages_per_day = 1")
+        env.fake.add(ZONE, "zone-forecast.http").add(FEED, ok(FEED))
+        self.worker(env).run_until_idle()
+        env.clock.advance(600)
+        env.deliver(request(M1, "ZONE_YORK"))
+        env.run()
+        self.assertEqual(len(env.fake.calls), 2)
+        self.assertEqual([(r["kind"], subject_of(raw)) for r, (_, raw) in zip(env.replies(), env.outbox())],
+                         [("content", "INQUIRY - " + ZONE)])
+        self.assertEqual(env.items(M1)[0]["state"], "done")
+
+    def test_rescheduled_after_success(self):
+        env = self.env(rows=ZONE_ROW)
+        env.fake.add(ZONE, "zone-forecast.http")
+        worker = self.worker(env)
+        self.assertTrue(worker.run_once())
+        env.clock.now = T0 + 30 * MINUTE - MICRO
+        self.assertFalse(worker.run_once())
+        env.clock.now = T0 + 30 * MINUTE
+        self.assertTrue(worker.run_once())
+        self.assertFalse(worker.run_once())
+        self.assertEqual(env.fake.urls(), [ZONE, ZONE])
+        self.assertEqual((env.cache()[0]["fetched_at"], env.tasks()), (stamp(T0 + 30 * MINUTE), []))
+
+    def test_rescheduled_after_failure_with_backoff(self):
+        env = self.env(rows=ZONE_ROW)
+        env.fake.add(ZONE, result(ZONE, 503, {}), fetch_module.FetchConnectError("x"), "zone-forecast.http")
+        worker = self.worker(env)
+        self.assertTrue(worker.run_once())
+        self.assertEqual([(t["reason"], t["attempts"], t["next_attempt_at"], t["last_error"]) for t in env.tasks()],
+                         [("schedule", 1, stamp(T0 + MINUTE), "http_503")])
+        env.clock.now = T0 + MINUTE - MICRO
+        self.assertFalse(worker.run_once())
+        env.clock.now = T0 + MINUTE
+        self.assertTrue(worker.run_once())
+        self.assertEqual([(t["attempts"], t["next_attempt_at"]) for t in env.tasks()], [(2, stamp(T0 + 3 * MINUTE))])
+        env.clock.now = T0 + 3 * MINUTE
+        self.assertTrue(worker.run_once())
+        self.assertEqual((env.cache()[0]["fetched_at"], env.tasks()), (stamp(T0 + 3 * MINUTE), []))
+        env.clock.now = T0 + 33 * MINUTE - MICRO
+        self.assertFalse(worker.run_once())
+        env.clock.now = T0 + 33 * MINUTE
+        self.assertTrue(worker.run_once())
+        self.assertEqual(len(env.fake.calls), 4)
+
+    def removed_case(self, config):
+        env = self.env(rows=ZONE_ROW + FEED_ROW)
+        env.fake.add(ZONE, "zone-forecast.http").add(FEED, fetch_module.FetchConnectError("x"))
+        self.assertEqual(self.worker(env).run_until_idle(), 2)  # ZONE cached; FEED retrying
+        self.assertEqual([(t["url"], t["reason"]) for t in env.tasks()], [(FEED, "schedule")])
+        worker = self.worker(env, config)  # the restart
+        env.clock.now = T0 + MINUTE
+        self.assertTrue(worker.run_once())  # the retry already due: one more fetch, then the task goes
+        self.assertEqual((env.fake.urls()[2:], env.tasks()), ([FEED], []))
+        env.clock.now = T0 + 2 * HOUR
+        return env, worker
+
+    def test_removed_entry_stops_after_a_restart(self):
+        env, worker = self.removed_case(self.load(30, ZONE_ROW))
+        self.assertTrue(worker.run_once())
+        self.assertFalse(worker.run_once())
+        self.assertEqual(env.fake.urls()[3:], [ZONE])  # the entry still listed is prefetched again
+
+    def test_prefetch_turned_off_stops_after_a_restart(self):
+        env, worker = self.removed_case(self.load(0, ZONE_ROW + FEED_ROW))
+        self.assertFalse(worker.run_once())
+        self.assertEqual(len(env.fake.calls), 3)
+
+    def test_one_fetch_at_a_time_per_host(self):
+        a, b = "https://feeds.example.org/a.txt", "https://feeds.example.org/b.txt"
+        env = self.env(rows=f"FEED_A\tFEEDS\turl:{a}\tA\nFEED_B\tFEEDS\turl:{b}\tB\n")
+        inner = []
+
+        def nested(url, kwargs):
+            inner.append(self.worker(env).run_once())
+            return ok(url)
+        env.fake.add(a, nested).add(b, ok(b))
+        self.assertTrue(self.worker(env).run_once())
+        self.assertEqual(inner, [False])
+        self.assertTrue(self.worker(env).run_once())
+        self.assertEqual(env.fake.urls(), [a, b])
+
+    def test_demand_first_and_the_node_cap(self):
+        env = self.env(rows=ZONE_ROW, extra="[limits]\nnode_fetches_per_hour = 1")
+        env.fake.add(ZONE, "zone-forecast.http").add(PAGE, ok(PAGE))
+        env.deliver(request(M1, PAGE))
+        env.run()
+        worker = self.worker(env)
+        self.assertTrue(worker.run_once())
+        self.assertEqual([(t["url"], t["reason"]) for t in env.tasks()], [(ZONE, "schedule")])
+        env.clock.now = T0 + HOUR - MICRO
+        self.assertFalse(worker.run_once())
+        env.clock.now = T0 + HOUR
+        self.assertTrue(worker.run_once())
+        self.assertEqual(env.fake.urls(), [PAGE, ZONE])
+
+    def test_host_down_holds_the_prefetch(self):
+        env = self.env(rows=ZONE_ROW)
+        env.fake.add(ZONE, "zone-forecast.http")
+        with env.db() as con:
+            con.execute("INSERT INTO fetch_hosts (host, consecutive_failures, down_until, last_attempt_at) "
+                        "VALUES ('tgftp.nws.noaa.gov', 3, ?, ?)", (stamp(T0 + MINUTE), stamp(T0)))
+        worker = self.worker(env)
+        self.assertFalse(worker.run_once())
+        self.assertEqual([t["reason"] for t in env.tasks()], ["schedule"])
+        env.clock.now = T0 + MINUTE
+        self.assertTrue(worker.run_once())
+
+
+# ---------------------------------------------------------------------------
+# Subject marker
+# ---------------------------------------------------------------------------
+
+class MarkerTests(unittest.TestCase):
+    def test_stale_marker(self):
+        cases = [(0, " (cached 0m)"), (1, " (cached 1m)"), (60, " (cached 60m)"), (119, " (cached 119m)"),
+                 (120, " (cached 2h)"), (179, " (cached 2h)"), (180, " (cached 3h)"), (1439, " (cached 23h)"),
+                 (2879, " (cached 47h)"), (2880, " (cached 2d)"), (4319, " (cached 2d)"), (4320, " (cached 3d)"),
+                 (525_600, " (cached 365d)")]
+        for minutes, marker in cases:
+            with self.subTest(minutes=minutes):
+                self.assertEqual(robot_module.stale_marker(minutes), marker)
+        with self.assertRaises(ValueError):
+            robot_module.stale_marker(-1)
+
+    def test_make_subject_keeps_the_marker(self):
+        make, marker = robot_module.make_subject, " (cached 90m)"
+        self.assertEqual(make("INQUIRY", "https://x.example.org/", marker=marker),
+                         "INQUIRY - https://x.example.org/ (cached 90m)")
+        self.assertEqual(make("INQUIRY", "a", "x", marker=marker), "INQUIRY - a: x (cached 90m)")
+        fits = "u" * 57  # 10 + 57 + 13 = 80
+        self.assertEqual(make("INQUIRY", fits, marker=marker), "INQUIRY - " + fits + marker)
+        self.assertEqual(make("INQUIRY", fits + "v", marker=marker), "INQUIRY - " + "u" * 54 + "..." + marker)
+        label = "https://www.example.org/" + "p" * 300
+        subject = make("INQUIRY", label, marker=marker)
+        self.assertEqual((subject, len(subject)), ("INQUIRY - " + label[:54] + "..." + marker, 80))
+        self.assertEqual(make("INQUIRY", label, "x", marker=" (cached 3d)"),
+                         "INQUIRY - " + label[:52] + "...: x (cached 3d)")
+        self.assertEqual(make("INQUIRY", label), "INQUIRY - " + label[:67] + "...")  # slice 1, unchanged
+        self.assertEqual(make("INQUIRY", "caf\u00e9\x1b", marker=marker), "INQUIRY - caf?? (cached 90m)")
+        with self.assertRaises(ValueError):
+            make("P" * 61, "label", marker=marker)  # 80 - 61 - 3 - 13 - 3 = 0
 
 
 # ---------------------------------------------------------------------------

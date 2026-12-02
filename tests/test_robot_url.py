@@ -11,6 +11,7 @@ that connects to a server on 127.0.0.1. Time comes from a fake clock.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import functools
 import io
 import re
@@ -28,7 +29,7 @@ from federated_cms import fetch as fetch_module
 from federated_cms import robot as robot_module
 from federated_cms.b2_message import message_mid
 from federated_cms.robot import reply_mid
-from federated_cms.robot_config import CatalogEntry, ConfigError, load_config
+from federated_cms.robot_config import CatalogEntry, ConfigError, RobotConfig, load_config
 from tests.lab_mailbox_helpers import mailbox_call
 from tests.robot_fetch_helpers import (
     ACCEPT, HTTP, PLAINTEXT, FakeFetch, FetchEnv, UnexpectedFetch, env_with, key_for, load_http,
@@ -195,6 +196,25 @@ class ConfigTests(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertEqual(self.problems(f"[robot]\ncache_max_bytes = {value}"),
                                  {f"robot.cache_max_bytes: {problem}"})
+
+    def test_prefetch_minutes(self):
+        self.assertEqual(load_config(BASIC).prefetch_minutes, 0)
+        # The basic fixture ends with its [catalog] table, so these lines belong to it.
+        for value in (0, 15, 60, 10080):
+            with self.subTest(value=value):
+                self.assertEqual(load_config(self.config(f"prefetch_minutes = {value}")).prefetch_minutes, value)
+        for value, problem in (("-1", "out of range"), ("1", "out of range"), ("14", "out of range"),
+                               ("10081", "out of range"), ("1_000_000", "out of range"),
+                               ('"60"', "must be an integer"), ("true", "must be an integer"),
+                               ("false", "must be an integer"), ("60.0", "must be an integer")):
+            with self.subTest(value=value):
+                self.assertEqual(self.problems(f"prefetch_minutes = {value}"),
+                                 {f"catalog.prefetch_minutes: {problem}"})
+        self.assertEqual(self.problems("[robot]\nprefetch_minutes = 60"), {"robot.prefetch_minutes: unknown key"})
+
+    def test_config_field_order(self):
+        names = [field.name for field in dataclasses.fields(RobotConfig)]
+        self.assertEqual(names[names.index("services"):], ["services", "cache_max_bytes", "prefetch_minutes"])
 
     def test_list_shows_url_entries(self):
         env = env_with(self, catalog=ZONE_ROW)
@@ -676,12 +696,56 @@ class StaleTests(unittest.TestCase):
         with self.assertLogs("federated_cms.robot", level="INFO") as logs:
             env.run()
         self.assertEqual(env.outbox()[1], (mid_for(1, inbound=M2), expected_raw(
-            mid_for(1, inbound=M2), "INQUIRY - " + URL_PAGE, body_text(*stale_lines(120), *page_lines()),
+            mid_for(1, inbound=M2), "INQUIRY - " + URL_PAGE + " (cached 2h)",
+            body_text(*stale_lines(120), *page_lines()),
             date="2026/11/25 06:33")))
         self.assertEqual(env.replies()[1]["kind"], "content")
         self.assertEqual(env.waits(), [])
         self.assertEqual(env.cache()[0]["last_used_at"], "2026-11-25T06:33:00.000000Z")
         self.assertEqual(matching(log_events(logs), "item", "mid=" + M2, "outcome=done", "source=stale"), ["INFO"])
+
+    def test_stale_subject_marker(self):
+        cases = ((timedelta(minutes=60), " (cached 60m)"),
+                 (timedelta(minutes=90, seconds=59, microseconds=999999), " (cached 90m)"),
+                 (timedelta(minutes=119, seconds=59, microseconds=999999), " (cached 119m)"),
+                 (timedelta(minutes=120), " (cached 2h)"),
+                 (timedelta(minutes=179, seconds=59), " (cached 2h)"),
+                 (timedelta(minutes=180), " (cached 3h)"),
+                 (timedelta(hours=24) - MICRO, " (cached 23h)"))
+        for age, marker in cases:
+            with self.subTest(marker=marker, age=age):
+                env = self.cached_env("unavailable.http")
+                env.clock.now = T0 + age
+                env.deliver(request(M2, URL_PAGE))
+                env.settle()
+                self.assertEqual([subject_of(raw) for _, raw in env.outbox()],
+                                 ["INQUIRY - " + URL_PAGE, "INQUIRY - " + URL_PAGE + marker])
+
+    def test_stale_marker_survives_a_long_label(self):
+        url = "https://www.example.org/" + "p" * 300
+        env = FetchEnv(self)
+        env.fake.add(url, "page.http", "unavailable.http")
+        env.deliver(request(M1, url))
+        env.settle()
+        env.clock.now = T0 + timedelta(minutes=90)
+        env.deliver(request(M2, url))
+        env.settle()
+        subjects = [subject_of(raw) for _, raw in env.outbox()]
+        # 80 - len("INQUIRY - ") - 3 = 67 characters fresh; 67 - len(" (cached 90m)") = 54 stale.
+        self.assertEqual(subjects, ["INQUIRY - " + url[:67] + "...", "INQUIRY - " + url[:54] + "... (cached 90m)"])
+        self.assertEqual([len(subject) for subject in subjects], [80, 80])
+        self.assertEqual(parse_reply(env.outbox()[1][1])[1].split("\r\n")[:2], stale_lines(90)[:2])
+
+    def test_catalog_entry_stale_subject(self):
+        env = env_with(self, catalog=ZONE_ROW)
+        env.fake.add(URL_ZONE, "zone-forecast.http", fetch_module.FetchConnectError("down"))
+        env.deliver(request(M1, "ZONE_YORK"))
+        env.settle()
+        env.clock.now = T0 + timedelta(hours=5, minutes=30)
+        env.deliver(request(M2, "ZONE_YORK"))
+        env.settle()
+        # 10 + 61 + 12 = 83 characters, so the label is cut to 80 - 10 - 12 - 3 = 55.
+        self.assertEqual(subject_of(env.outbox()[1][1]), f"INQUIRY - {URL_ZONE[:55]}... (cached 5h)")
 
     def test_age_rounds_down(self):
         env = self.cached_env(fetch_module.FetchTimeoutError("slow"))
@@ -1250,6 +1314,39 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(len(fake.calls), 1)
         pending = mailbox_call(self.store, "N0CALL", "pending")
         self.assertEqual([subject_of(raw) for _, raw in pending], ["INQUIRY - " + URL_PAGE])
+
+    def prefetch_config(self, minutes=60):
+        path = copy_basic(self.root / "prefetch", f"prefetch_minutes = {minutes}")
+        with open(path.parent / "catalog.tsv", "a", encoding="ascii", newline="\n") as handle:
+            handle.write(ZONE_ROW)
+        return path
+
+    def test_once_prefetches_catalog_entries(self):
+        fake = FakeFetch().add(URL_ZONE, "zone-forecast.http")
+        with patch("federated_cms.fetch.fetch", fake):
+            code, _, _ = self.call(["run", "--config", str(self.prefetch_config()), "--database",
+                                    str(self.database), "--once"])
+        self.assertEqual((code, fake.urls()), (0, [URL_ZONE]))
+        with contextlib.closing(sqlite3.connect(self.database)) as con:
+            self.assertEqual(con.execute("SELECT url FROM fetch_cache").fetchall(), [(URL_ZONE,)])
+            self.assertEqual(con.execute("SELECT count(*) FROM robot_replies").fetchone(), (0,))
+
+    def test_loop_workers_get_the_prefetch_schedule(self):
+        path = self.prefetch_config(30)
+        built = []
+
+        class Worker:
+            def __init__(self, *args, **kwargs):
+                built.append(kwargs.get("scheduled"))
+
+            def run_until_idle(self, *args, **kwargs):
+                return 0
+        with patch.object(robot_module, "FetchWorker", Worker), \
+                patch("federated_cms.robot.time.sleep", side_effect=KeyboardInterrupt):
+            code, _, _ = self.call(["run", "--config", str(path), "--database", str(self.database)])
+        self.assertEqual(code, 0)
+        expected = ((robot_module.url_spec(URL_ZONE), timedelta(minutes=30)),)
+        self.assertEqual([tuple(s) for s in built], [expected] * 4)
 
     def test_once_reports_a_failing_fetch_pass(self):
         with patch("federated_cms.robot.FetchWorker.run_until_idle", side_effect=ValueError("secret-detail")):
