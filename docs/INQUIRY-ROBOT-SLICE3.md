@@ -5,8 +5,9 @@
 This is the exact behaviour of slice 3 of the robot designed in
 `docs/INQUIRY-ROBOT.md` (section 5, "Fetching and caching"; section 10,
 item 3): the shared cache, the fetch worker, URL items in `INQUIRY` mail,
-`url:` catalog targets, stale answers with their age, `max_wait`,
-scheduled fetches, and the janitor for the cache and for raw `QTH` mail.
+`url:` catalog targets, stale answers with their age (in the body and as
+a subject marker), `max_wait`, scheduled fetches and catalog prefetch, and
+the janitor for the cache and for raw `QTH` mail.
 Slices 1 and 2 ([INQUIRY-ROBOT-SLICE1.md](INQUIRY-ROBOT-SLICE1.md),
 [INQUIRY-ROBOT-SLICE2.md](INQUIRY-ROBOT-SLICE2.md)) stay in force except
 where this file changes them. Where this file and INQUIRY-ROBOT.md differ,
@@ -17,8 +18,8 @@ an implementation pass.
 
 | Test file | Covers |
 | --- | --- |
-| `tests/test_robot_url.py` | configuration, schema and migration from slice 2, URL items and `url:` targets, every reply, stale answers, `max_wait`, the messages limit before fetching, crash points on the item side, the real fetcher through its `network=` seam, `main run`, logging, hostile input |
-| `tests/test_robot_fetch.py` | `FetchWorker`: one task per key, claims, per-host serialisation, the overall cap, the node cap, backoff, `Retry-After`, hosts down, leases, crash points, scheduled fetches; `normalize_url`, `url_spec`, `backoff`, `retry_after`; the janitor |
+| `tests/test_robot_url.py` | configuration (including `catalog.prefetch_minutes`), schema and migration from slice 2, URL items and `url:` targets, every reply, stale answers and their subject marker, `max_wait`, the messages limit before fetching, crash points on the item side, the real fetcher through its `network=` seam, `main run`, logging, hostile input |
+| `tests/test_robot_fetch.py` | `FetchWorker`: one task per key, claims, per-host serialisation, the overall cap, the node cap, backoff, `Retry-After`, hosts down, leases, crash points, scheduled fetches, catalog prefetch; `normalize_url`, `url_spec`, `backoff`, `retry_after`, `stale_marker`, `make_subject` with a marker; the janitor |
 | `tests/robot_fetch_helpers.py` | fake `fetch` with saved responses, fixture loading (test code, not contract) |
 | `tests/fixtures/robot/http/` | saved HTTP responses: synthetic pages and one NWS product; provenance in its `README.md` |
 | `tests/fixtures/robot/slice2-database.sql` | a database written by the slice 2 code (`iterdump`), for the migration tests |
@@ -37,8 +38,8 @@ The implementation edits these three source files and no others:
 
 | File | Change |
 | --- | --- |
-| `src/federated_cms/robot.py` | edit: schema, URL items and `url:` targets, `FetchSpec`, `url_spec`, `user_agent`, `backoff`, `retry_after`, `FetchWorker`, `prune_fetch`, `prune_qth_mail`, item deadlines, the janitor in the prune step, `main run` |
-| `src/federated_cms/robot_config.py` | edit: `url:` catalog targets, `robot.cache_max_bytes`, `node.contact` rule |
+| `src/federated_cms/robot.py` | edit: schema, URL items and `url:` targets, `FetchSpec`, `url_spec`, `user_agent`, `backoff`, `retry_after`, `stale_marker`, the `marker` argument of `make_subject`, `prefetch_schedule`, `FetchWorker`, `prune_fetch`, `prune_qth_mail`, item deadlines, the janitor in the prune step, `main run` |
+| `src/federated_cms/robot_config.py` | edit: `url:` catalog targets, `robot.cache_max_bytes`, `catalog.prefetch_minutes`, `node.contact` rule |
 | `src/federated_cms/fetch.py` | edit: add the public `normalize_url` (a wrapper of the existing private `_url`); nothing else changes |
 
 `lab_mailbox.py`, `inquiry.py`, `plaintext.py`, `b2f.py` and
@@ -149,9 +150,15 @@ Changes to the slice 1 configuration table:
 | --- | --- | --- | --- |
 | `node.contact` | string | none | required when `robot.url_items` is true **or the loaded catalog holds at least one `url:` entry**; same pattern as slice 1 |
 | `robot.cache_max_bytes` | integer | 200,000,000 | 2,000,000 to 100,000,000,000 |
+| `catalog.prefetch_minutes` | integer | 0 | 0 (no prefetch), or 15 to 10,080 (one week) |
 
-`RobotConfig` gains `cache_max_bytes: int = 200_000_000`, after
-`services`. `node.contact: required` is reported once, whichever rule asks
+`RobotConfig` gains `cache_max_bytes: int = 200_000_000` after
+`services`, then `prefetch_minutes: int = 0`. Both keys are checked like
+the slice 1 integers: a value that is not an `int` (a boolean, a string,
+a float) gives `<key>: must be an integer`, and one outside its range
+gives `<key>: out of range`, the key then taking its default.
+`prefetch_minutes` values 1 to 14 are out of range. `prefetch_minutes`
+belongs to the `[catalog]` table, which still requires `file`. `node.contact: required` is reported once, whichever rule asks
 for it.
 
 ### `url:` catalog targets
@@ -219,6 +226,9 @@ def backoff(attempts: int) -> timedelta
 def retry_after(value: str | None, now: datetime) -> timedelta | None
 def prune_fetch(con: sqlite3.Connection, now: datetime, *, cache_max_bytes: int) -> dict[str, int]
 def prune_qth_mail(con: sqlite3.Connection, now: datetime) -> int
+def stale_marker(age_minutes: int) -> str
+def make_subject(prefix: str, label: str, suffix: str = "", marker: str = "") -> str   # changed
+def prefetch_schedule(config: RobotConfig) -> tuple[tuple[FetchSpec, timedelta], ...]
 
 class FetchWorker:
     def __init__(self, store: SQLiteStore, config: RobotConfig, *,
@@ -256,6 +266,37 @@ many seconds, or an HTTP date read by `email.utils.parsedate_to_datetime`
 (a result without a time zone is UTC), giving the date minus `now`, or
 `timedelta(0)` when that is negative. Anything else, including any
 exception from the date parser, gives `None`. No cap is applied here.
+
+**`stale_marker(age_minutes)`** gives the subject marker of a stale
+reply, `N` being `age_minutes`:
+
+| `N` | Marker |
+| --- | --- |
+| 0 to 119 | `" (cached <N>m)"` |
+| 120 to 2,879 | `" (cached <N // 60>h)"` |
+| 2,880 or more | `" (cached <N // 1440>d)"` |
+
+Each starts with one space; the number is decimal without leading zeros,
+rounded down. So 60 gives ` (cached 60m)`, 119 ` (cached 119m)`, 120
+` (cached 2h)`, 179 ` (cached 2h)`, 1,439 ` (cached 23h)`, 2,879
+` (cached 47h)`, 2,880 ` (cached 2d)`, 4,320 ` (cached 3d)`. A negative
+`N` raises `ValueError`.
+
+**`make_subject(prefix, label, suffix="", marker="")`** is slice 1's
+function with one more argument. `label` is made printable as before;
+`end = (": " + suffix if suffix else "") + marker`; the subject is
+`prefix + " - " + label + end`. When that is longer than 80 characters,
+the label alone is shortened: `n = 80 - len(prefix) - 3 - len(end) - 3`,
+`ValueError` when `n < 1`, else the subject is `prefix + " - " +
+label[:n] + "..." + end`. The marker is never cut or dropped. Calls
+without `marker` give exactly the slice 1 subjects.
+
+**`prefetch_schedule(config)`** is `()` when `config.prefetch_minutes` is
+0. Otherwise it has one pair `(url_spec(<URL>), timedelta(minutes=
+config.prefetch_minutes))` for each catalog entry whose target starts with
+`url:`, in catalog order, `<URL>` being the target without `url:`; a pair
+whose key an earlier pair has is left out, so two entries for one URL are
+fetched once.
 
 ## Items
 
@@ -375,7 +416,7 @@ as a decimal number. Bodies are `content_lines`, an empty line and `via
 | Reply | Subject | `content_lines` | `robot_replies.kind` | Item |
 | --- | --- | --- | --- | --- |
 | content, fresh | `make_subject("INQUIRY", L)` | the lines of `text` | `content` | `done` |
-| content, stale | `make_subject("INQUIRY", L)` | `<H> unavailable, try later.`, `Older copy follows, age <N> min.`, `""`, the lines of `text` | `content` | `done` |
+| content, stale | `make_subject("INQUIRY", L, marker=stale_marker(N))` | `<H> unavailable, try later.`, `Older copy follows, age <N> min.`, `""`, the lines of `text` | `content` | `done` |
 | HTTP status | `make_subject("INQUIRY", L, "HTTP <s>")` | `The server answered HTTP <s>.` | `error` | `done` |
 | not text | `make_subject("INQUIRY", L, "not text")` | `The address did not return a text page.` | `error` | `done` |
 | `try later` | `make_subject("INQUIRY", L, "try later")` | `Could not reach <H>; try later.` | `error` | `done` |
@@ -387,8 +428,17 @@ as a decimal number. Bodies are `content_lines`, an empty line and `via
 
 "The lines of `text`" is `text.split("\n")` without the final empty
 string (`render` ends with one `\n`). `<N>` is the whole number of
-minutes from the entry's `fetched_at` to `now`, rounded down. The stale
-subject is the same as the fresh one; the body says it is older.
+minutes from the entry's `fetched_at` to `now`, rounded down, the same
+number in the body and in the marker. A stale copy is always at least
+its freshness old (60 minutes for URL specs), and URL specs keep copies
+for 24 hours, so URL replies show markers from ` (cached 60m)` to
+` (cached 23h)`. Examples, for `https://www.example.org/field-day.html`
+and for a 300-character URL `U`, both 90 minutes old:
+
+```text
+INQUIRY - https://www.example.org/field-day.html (cached 90m)
+INQUIRY - <the first 54 characters of U>... (cached 90m)
+```
 
 The fresh content reply for the saved NWS product
 (`tests/fixtures/robot/http/zone-forecast.http`, from
@@ -500,7 +550,10 @@ result is discarded. Otherwise, by outcome:
    item may have changed to `demand` during the fetch): for **failed**
    with `reason='demand'`, delete it. Otherwise, if
    `reason='demand'` and no item with `state='waiting'` has a wait row for
-   the key (after step 3), delete it. Otherwise set `next_attempt_at = now
+   the key (after step 3), delete it. Otherwise, if `reason='schedule'`
+   and no spec in this worker's `scheduled` has the key (its catalog entry
+   was removed, or prefetch turned off, before a restart), delete it.
+   Otherwise set `next_attempt_at = now
    + delay`, `last_error=code`, lease cleared, where `delay =
    backoff(attempts)`; for a retry from an HTTP result, `delay =
    max(backoff(attempts), min(retry_after(headers.get("retry-after"),
@@ -519,7 +572,25 @@ and log `event=fetch`.
 So the first failed attempt answers every waiting item that has a usable
 older copy; items with nothing usable keep waiting for a later attempt
 until their deadline. A demand task nobody waits for is dropped after a
-failure; a scheduled task backs off and stays.
+failure; a scheduled task backs off and stays while its worker still
+schedules it.
+
+### Catalog prefetch
+
+`main run` gives every `FetchWorker` it builds `scheduled=
+prefetch_schedule(config)`. So with `catalog.prefetch_minutes` set, each
+`url:` entry is fetched when the worker starts (no task and no cache row:
+due) and again whenever its cache row is `prefetch_minutes` old, as
+scheduled tasks under every claim rule above: one fetch at a time per
+host, the overall cap, hosts down, backoff and `Retry-After` after a
+failure, and the node cap (each claim writes a `fetch_log` row). Demand
+tasks are claimed first. A prefetch belongs to no account: it writes no
+`robot_items`, `robot_replies` or other per-account row and counts
+against no account limit. An item that finds the prefetched copy fresh
+is answered from it without a fetch. Removing an entry from the catalog,
+or setting `prefetch_minutes = 0`, and restarting stops its prefetch: no
+new task is scheduled, and a task already retrying is deleted at its next
+result (step 4 above), after at most one more fetch.
 
 ## Janitor
 
@@ -592,6 +663,8 @@ bytes until it has been dispatched (slice 2 then stores nothing, outcome
   loop of slice 1 unchanged (`time.sleep(1)` between passes). On
   `KeyboardInterrupt` it sets the event, joins every fetch thread, and
   returns 0. Fetch threads never call `time.sleep`.
+- Every `FetchWorker` built here, in either mode, gets `scheduled=
+  prefetch_schedule(config)` ([Catalog prefetch](#catalog-prefetch)).
 
 The `Robot` never calls `fetch`, and nothing in the B2F session does:
 mail is queued by the hook, items wait, and fetch threads fill the cache.
@@ -688,7 +761,7 @@ Made for this contract on 2026-12-02, against INQUIRY-ROBOT.md:
 10. **Stale answers come at the first failed attempt**, not at the
     deadline, with the wording of `format_nws_error` (`<host>
     unavailable, try later.`, `Older copy follows, age N min.`). The
-    subject is unchanged.
+    subject also says so (decision 26).
 11. **`max_wait` counts from the item's creation.** At the deadline an
     item with nothing usable gets `Could not reach <host>; try later.`
     Items left open by slices 1 and 2 get a deadline from their
@@ -720,10 +793,9 @@ Made for this contract on 2026-12-02, against INQUIRY-ROBOT.md:
     mail outlives the 90-day position retention". A report still queued
     keeps its bytes until dispatched, so slice 2's `expired` outcome still
     applies. The `robot_inbox` row stays until the slice 7 rule.
-21. **Scheduled fetches are an API in this slice**:
-    `FetchWorker(scheduled=...)` with a due rule on the cache's
-    `fetched_at`. Nothing in `main` schedules yet; `SOLAR` (5) and feeds
-    (6) are the first users.
+21. **Scheduled fetches are an API** (`FetchWorker(scheduled=...)`) with a
+    due rule on the cache's `fetched_at`. In this slice its only user is
+    catalog prefetch (decision 25); `SOLAR` (5) and feeds (6) come later.
 22. **A fetch result whose lease expired is discarded**; the default
     fetch lease is 120 s, four times the fetcher's 30 s total timeout.
 23. **Text media only**: a NULL content type, `text/*` or
@@ -731,10 +803,17 @@ Made for this contract on 2026-12-02, against INQUIRY-ROBOT.md:
 24. **Fetch threads use `Event.wait`**, so the slice 1 test that counts
     `time.sleep` calls in the main loop still holds.
 
+25. **Catalog prefetch** (`catalog.prefetch_minutes`, default 0 = off,
+    otherwise 15 minutes to one week) fetches every `url:` entry on that
+    interval through the scheduled-fetch API, under the same claim rules
+    and caps as demand fetches, and against no account. A schedule task
+    whose worker no longer schedules it is deleted at its next result, so
+    a removed entry stops after a restart.
+26. **A stale reply's subject ends with its age**, ` (cached 90m)`,
+    ` (cached 5h)` or ` (cached 3d)`: minutes under 2 hours, hours under
+    48 hours, then days, always rounded down. A long label is shortened to
+    keep the marker within 80 characters. Fresh replies carry no marker.
+
 ## Open questions
 
-1. Should the sysop be able to schedule `url:` catalog entries (for
-   example `catalog.prefetch_minutes`), so popular forecasts are answered
-   from the cache at once? The mechanism exists; the setting does not.
-2. Should a stale reply's subject carry a suffix such as `older copy`?
-   The observed Winlink subject has none, so this contract adds none.
+None.
