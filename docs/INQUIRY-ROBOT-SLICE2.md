@@ -2,6 +2,10 @@
 
 **Status:** contract for implementation. Nothing here is implemented yet.
 
+Slice 3 ([INQUIRY-ROBOT-SLICE3.md](INQUIRY-ROBOT-SLICE3.md)) adds the fetch
+tables and the janitor, which also deletes the raw bytes of `QTH` mail 90
+days after receipt (decision 2 below); where they differ, slice 3 wins.
+
 This is the exact behaviour of slice 2 of the robot designed in
 `docs/INQUIRY-ROBOT.md` (section 3, "`QTH`"; section 10, item 2): position
 reports sent to `QTH` are read, the position is stored per account, an
