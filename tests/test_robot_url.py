@@ -10,8 +10,11 @@ that connects to a server on 127.0.0.1. Time comes from a fake clock.
 """
 from __future__ import annotations
 
+import collections
 import contextlib
 import dataclasses
+import signal
+import sys
 import functools
 import io
 import re
@@ -26,6 +29,7 @@ from unittest.mock import patch
 
 from federated_cms import CMSCore, SQLiteStore
 from federated_cms import fetch as fetch_module
+from federated_cms import plaintext
 from federated_cms import robot as robot_module
 from federated_cms.b2_message import message_mid
 from federated_cms.robot import reply_mid
@@ -243,7 +247,7 @@ class SchemaTests(unittest.TestCase):
         r = robot_module
         self.assertEqual(r.URL_ACCEPT, ACCEPT)
         self.assertEqual((r.URL_MAX_BYTES, r.URL_FRESHNESS, r.URL_MAX_STALE),
-                         (2_000_000, timedelta(hours=1), timedelta(hours=24)))
+                         (500_000, timedelta(hours=1), timedelta(hours=24)))
         self.assertEqual((r.FETCH_CONCURRENCY, r.FETCH_LEASE_SECONDS, r.BACKOFF_MAX, r.RETRY_AFTER_MAX),
                          (4, 120, timedelta(minutes=30), timedelta(minutes=60)))
         self.assertEqual((r.HOST_DOWN_AFTER, r.MAX_STEPS, r.TITLE_MAX), (3, 8, 200))
@@ -267,7 +271,8 @@ class SchemaTests(unittest.TestCase):
             ("last_error", "TEXT", 0, 0), ("created_at", "TEXT", 1, 0)])
         self.assertEqual(columns(env, "fetch_hosts"), [
             ("host", "TEXT", 0, 1), ("consecutive_failures", "INTEGER", 1, 0), ("down_until", "TEXT", 0, 0),
-            ("last_success_at", "TEXT", 0, 0), ("last_error", "TEXT", 0, 0), ("last_attempt_at", "TEXT", 1, 0)])
+            ("last_success_at", "TEXT", 0, 0), ("last_error", "TEXT", 0, 0), ("last_attempt_at", "TEXT", 1, 0),
+            ("failure_key", "TEXT", 0, 0), ("failure_keys", "INTEGER", 1, 0)])
         self.assertEqual(columns(env, "fetch_log"), [("started_at", "TEXT", 1, 0), ("host", "TEXT", 1, 0)])
         self.assertEqual(columns(env, "robot_item_waits"), [
             ("item_id", "INTEGER", 1, 1), ("cache_key", "TEXT", 1, 2), ("error", "TEXT", 0, 0)])
@@ -441,6 +446,34 @@ class UrlItemTests(unittest.TestCase):
     def setUp(self):
         self.env = FetchEnv(self)
 
+    def test_extraction_runs_once_per_entry(self):
+        env = self.env
+        env.fake.add(URL_PAGE, "page.http")
+        real = plaintext.extract
+        calls = []
+
+        def counting(*args, **kwargs):
+            calls.append(kwargs["fetched_at"])
+            return real(*args, **kwargs)
+        robot, worker = env.robot(), env.worker()
+        with patch("federated_cms.plaintext.extract", counting):
+            for mid, url in ((M1, URL_PAGE), (M2, URL_PAGE), (M3, "https://WWW.Example.org:443/field-day.html#a")):
+                env.deliver(request(mid, url))
+            robot.run_until_idle()
+            self.assertEqual(worker.run_until_idle(), 1)
+            robot.run_until_idle()
+            self.assertEqual(len(env.outbox()), 3)
+            self.assertEqual(calls, [T0])  # three replies, one extraction
+            self.assertEqual(env.outbox()[0][1], expected_raw(mid_for(1), "INQUIRY - " + URL_PAGE,
+                                                              body_text(*page_lines())))
+            env.clock.advance(7200)  # a refetch gives a new entry, extracted again
+            env.deliver(request("REQ000000004", URL_PAGE))
+            robot.run_until_idle()
+            worker.run_until_idle()
+            robot.run_until_idle()
+            self.assertEqual(calls, [T0, T0 + 2 * HOUR])
+            self.assertEqual(len(env.outbox()), 4)
+
     def test_request_waits_then_fetch_then_reply(self):
         env = self.env
         env.fake.add(URL_PAGE, "page.http")
@@ -451,7 +484,7 @@ class UrlItemTests(unittest.TestCase):
                                           "lease_until", "finished_at")),
                          ("url", "waiting", 1, 0, "2026-11-25T10:33:00.000000Z", None, None, None))
         self.assertEqual([row_tuple(t, TASK_COLUMNS) for t in env.tasks()], [(
-            key_for(URL_PAGE), "url", URL_PAGE, ACCEPT, 2_000_000, HOST, 3600, 86400, "demand", 0,
+            key_for(URL_PAGE), "url", URL_PAGE, ACCEPT, 500_000, HOST, 3600, 86400, "demand", 0,
             "2026-11-25T04:33:00.000000Z", None, None, None, "2026-11-25T04:33:00.000000Z")])
         self.assertEqual([tuple(w) for w in env.waits()], [(item["id"], key_for(URL_PAGE), None)])
         self.assertEqual((env.fake.calls, env.outbox(), env.cache()), ([], [], []))
@@ -463,7 +496,7 @@ class UrlItemTests(unittest.TestCase):
         self.assertEqual(url, URL_PAGE)
         self.assertEqual(set(kwargs), {"user_agent", "accept", "max_bytes", "deny_networks"})
         self.assertTrue(ua_ok(kwargs["user_agent"]), kwargs["user_agent"])
-        self.assertEqual((kwargs["accept"], kwargs["max_bytes"], tuple(kwargs["deny_networks"])), (ACCEPT, 2_000_000, ()))
+        self.assertEqual((kwargs["accept"], kwargs["max_bytes"], tuple(kwargs["deny_networks"])), (ACCEPT, 500_000, ()))
         body = load_http("page.http")[3]
         self.assertEqual([row_tuple(c, CACHE_COLUMNS) for c in env.cache()], [(
             key_for(URL_PAGE), "url", URL_PAGE, 200, "text/html; charset=utf-8", len(body),
@@ -474,7 +507,8 @@ class UrlItemTests(unittest.TestCase):
         self.assertEqual(env.waits(), [])
         self.assertEqual(env.items(M1)[0]["state"], "ready")
         self.assertEqual([tuple(h) for h in env.hosts()],
-                         [(HOST, 0, None, "2026-11-25T04:33:05.000000Z", None, "2026-11-25T04:33:05.000000Z")])
+                         [(HOST, 0, None, "2026-11-25T04:33:05.000000Z", None, "2026-11-25T04:33:05.000000Z",
+                           None, 0)])
         self.assertEqual([tuple(r) for r in env.fetch_log()], [("2026-11-25T04:33:05.000000Z", HOST)])
 
         env.clock.advance(5)
@@ -692,7 +726,7 @@ class StaleTests(unittest.TestCase):
         self.assertEqual((cache["fetched_at"], cache["last_error"], cache["last_error_at"]),
                          ("2026-11-25T04:33:00.000000Z", "http_503", "2026-11-25T06:33:00.000000Z"))
         self.assertEqual([tuple(h)[:3] + tuple(h)[4:] for h in env.hosts()],
-                         [(HOST, 1, None, "http_503", "2026-11-25T06:33:00.000000Z")])
+                         [(HOST, 1, None, "http_503", "2026-11-25T06:33:00.000000Z", key_for(URL_PAGE), 1)])
         with self.assertLogs("federated_cms.robot", level="INFO") as logs:
             env.run()
         self.assertEqual(env.outbox()[1], (mid_for(1, inbound=M2), expected_raw(
@@ -703,6 +737,51 @@ class StaleTests(unittest.TestCase):
         self.assertEqual(env.waits(), [])
         self.assertEqual(env.cache()[0]["last_used_at"], "2026-11-25T06:33:00.000000Z")
         self.assertEqual(matching(log_events(logs), "item", "mid=" + M2, "outcome=done", "source=stale"), ["INFO"])
+
+    def test_refresh_answered_403_serves_the_old_copy(self):
+        env = self.cached_env(result(URL_PAGE, 403, {"Content-Type": "text/html"}, b"<p>forbidden</p>"))
+        env.clock.now = T0 + 2 * HOUR
+        env.deliver(request(M2, URL_PAGE))
+        env.settle()
+        self.assertEqual(env.outbox()[1], (mid_for(1, inbound=M2), expected_raw(
+            mid_for(1, inbound=M2), "INQUIRY - " + URL_PAGE + " (cached 2h)",
+            body_text(*stale_lines(120), *page_lines()), date="2026/11/25 06:33")))
+        cache = env.cache()[0]
+        self.assertEqual((cache["status"], cache["fetched_at"], cache["last_error"]),
+                         (200, "2026-11-25T04:33:00.000000Z", "http_403"))
+
+    def test_refresh_answered_404_replaces_the_copy(self):
+        env = self.cached_env(result(URL_PAGE, 404, {"Content-Type": "text/html"}, b"<p>gone</p>"))
+        env.clock.now = T0 + 2 * HOUR
+        env.deliver(request(M2, URL_PAGE))
+        env.settle()
+        self.assertEqual(subject_of(env.outbox()[1][1]), f"INQUIRY - {URL_PAGE}: HTTP 404")
+        self.assertEqual(env.cache()[0]["status"], 404)
+
+    def test_entry_from_the_future_is_refetched(self):
+        for later in ("page.http", fetch_module.FetchConnectError("down")):
+            with self.subTest(later=later):
+                env = FetchEnv(self)
+                robot, worker = env.robot(), env.worker()
+                self.assertFalse(robot.run_once())  # its first prune is done; the next is an hour away
+                with env.db() as con:  # the clock went back an hour after this entry was written
+                    con.execute("INSERT INTO fetch_cache VALUES (?, 'url', ?, 200, 'text/plain', ?, 6, ?, ?, ?, ?, "
+                                "NULL, NULL)", (key_for(URL_PAGE), URL_PAGE, b"Later\n", stamp(T0 + HOUR),
+                                                stamp(T0 + 2 * HOUR), stamp(T0 + 25 * HOUR), stamp(T0 + HOUR)))
+                env.fake.add(URL_PAGE, later)
+                env.deliver(request(M1, URL_PAGE))
+                robot.run_until_idle()
+                self.assertEqual((env.items(M1)[0]["state"], env.outbox()), ("waiting", []))
+                self.assertTrue(worker.run_once())
+                robot.run_until_idle()
+                self.assertEqual(len(env.fake.calls), 1)
+                if later == "page.http":
+                    self.assertEqual(env.outbox(), [(mid_for(1), expected_raw(
+                        mid_for(1), "INQUIRY - " + URL_PAGE, body_text(*page_lines())))])
+                    self.assertEqual(env.cache()[0]["fetched_at"], stamp(T0))
+                else:  # the future copy is not usable either: the item keeps waiting
+                    self.assertEqual((env.outbox(), env.items(M1)[0]["state"]), ([], "waiting"))
+                    self.assertEqual(env.cache()[0]["fetched_at"], stamp(T0 + HOUR))
 
     def test_stale_subject_marker(self):
         cases = ((timedelta(minutes=60), " (cached 60m)"),
@@ -861,7 +940,7 @@ class StaleTests(unittest.TestCase):
         self.assertEqual(env.items(M1)[0]["state"], "ready")
         self.assertEqual([w["error"] for w in env.waits()], [type(error).__name__])
         self.assertEqual([tuple(h) for h in env.hosts()],
-                         [(HOST, 0, None, None, type(error).__name__, "2026-11-25T04:33:00.000000Z")])
+                         [(HOST, 0, None, None, type(error).__name__, "2026-11-25T04:33:00.000000Z", None, 0)])
         env.run()
         return env
 
@@ -930,6 +1009,16 @@ class ItemRuleTests(unittest.TestCase):
         item = env.items(M2)[0]
         self.assertEqual(row_tuple(item, ("state", "finished_at")), ("limited", "2026-11-25T04:34:00.000000Z"))
         self.assertEqual((env.tasks(), env.waits(), len(env.outbox())), ([], [], 1))
+
+    def test_waiting_items_count_against_messages_per_day(self):
+        env = env_with(self, "[limits]\nmessages_per_day = 2")
+        urls = ["https://a.example.org/", "https://b.example.org/", "https://c.example.org/"]
+        env.deliver(request(M1, *urls))
+        env.run()
+        self.assertEqual([i["state"] for i in env.items(M1)], ["waiting", "waiting", "limited"])
+        self.assertEqual([t["url"] for t in env.tasks()], urls[:2])
+        self.assertEqual(len(env.waits()), 2)
+        self.assertEqual(env.fake.calls, [])
 
     def test_messages_limit_counts_today_only(self):
         env = env_with(self, "[limits]\nmessages_per_day = 1")
@@ -1334,9 +1423,12 @@ class CommandLineTests(unittest.TestCase):
     def test_loop_workers_get_the_prefetch_schedule(self):
         path = self.prefetch_config(30)
         built = []
+        self_test = self
 
         class Worker:
             def __init__(self, *args, **kwargs):
+                self_test.assertNotIn("fetch", kwargs)  # the real fetch, looked up at each call
+                self_test.assertNotIn("network", kwargs)
                 built.append(kwargs.get("scheduled"))
 
             def run_until_idle(self, *args, **kwargs):
@@ -1347,6 +1439,65 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(code, 0)
         expected = ((robot_module.url_spec(URL_ZONE), timedelta(minutes=30)),)
         self.assertEqual([tuple(s) for s in built], [expected] * 4)
+
+    def test_sigterm_takes_the_interrupt_path(self):
+        installed = []
+
+        def fake_signal(signum, handler):
+            installed.append((signum, handler))
+            return "previous-handler"
+
+        def sleep(seconds):
+            installed[0][1](signal.SIGTERM, None)  # SIGTERM arrives while the main loop sleeps
+        joined = []
+        with patch("federated_cms.robot.signal.signal", side_effect=fake_signal), \
+                patch("federated_cms.robot.FetchWorker.run_until_idle", autospec=True, return_value=0), \
+                patch("federated_cms.robot.time.sleep", side_effect=sleep):
+            code, _, _ = self.call(["run", "--config", str(BASIC), "--database", str(self.database)])
+            joined = [t.name for t in threading.enumerate() if t.name.startswith("fcms-fetch-")]
+        self.assertEqual((code, joined), (0, []))
+        self.assertEqual([signum for signum, _ in installed], [signal.SIGTERM, signal.SIGTERM])
+        self.assertEqual(installed[1][1], "previous-handler")  # restored before returning
+        with self.assertRaises(KeyboardInterrupt):
+            installed[0][1](signal.SIGTERM, None)
+
+    def test_once_installs_no_signal_handler(self):
+        with patch("federated_cms.robot.signal.signal") as installed, \
+                patch("federated_cms.fetch.fetch", FakeFetch()):
+            code, _, _ = self.call(["run", "--config", str(BASIC), "--database", str(self.database), "--once"])
+        self.assertEqual((code, installed.call_count), (0, 0))
+
+    def test_fetch_threads_stop_between_passes(self):
+        stops = []
+        real_event = threading.Event
+
+        class RecordingEvent(real_event):
+            def __init__(self):
+                super().__init__()
+                if sys._getframe(1).f_globals.get("__name__") == "federated_cms.robot":
+                    stops.append(self)  # the stop event, not threading's own events
+        lock = threading.Lock()
+        after_stop = collections.Counter()
+        arguments = set()
+
+        def busy(worker, *args, **kwargs):
+            with lock:
+                arguments.add((args, tuple(sorted(kwargs.items()))))
+                if any(event.is_set() for event in stops):
+                    name = threading.current_thread().name
+                    after_stop[name] += 1
+                    if after_stop[name] > 50:
+                        return 0  # lets a thread that ignores stop reach stop.wait, so the test ends
+            return 8  # always a full pass: there may be more work
+        with patch("federated_cms.robot.threading.Event", RecordingEvent), \
+                patch("federated_cms.robot.FetchWorker.run_until_idle", autospec=True, side_effect=busy), \
+                patch("federated_cms.robot.signal.signal", return_value=None), \
+                patch("federated_cms.robot.time.sleep", side_effect=KeyboardInterrupt):
+            code, _, _ = self.call(["run", "--config", str(BASIC), "--database", str(self.database)])
+        self.assertEqual(code, 0)
+        self.assertEqual(len(stops), 1)
+        self.assertEqual(arguments, {((), (("max_steps", 8),))})
+        self.assertLessEqual(max(after_stop.values(), default=0), 1)  # at most the pass already started
 
     def test_once_reports_a_failing_fetch_pass(self):
         with patch("federated_cms.robot.FetchWorker.run_until_idle", side_effect=ValueError("secret-detail")):

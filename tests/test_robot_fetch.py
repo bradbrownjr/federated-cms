@@ -35,6 +35,7 @@ MICRO = timedelta(microseconds=1)
 MINUTE = timedelta(minutes=1)
 HOUR = timedelta(hours=1)
 PAGE = "https://www.example.org/page.html"
+OTHER = "https://www.example.org/a.txt"  # same host as PAGE; its key sorts first
 
 
 def request(mid, *lines, **kwargs):
@@ -88,7 +89,8 @@ class NormalizeUrlTests(unittest.TestCase):
     def test_refused(self):
         for url in ("", "ftp://example.org/", "https://localhost/", "http://example.org:8080/", "https://a b.org/",
                     "https://user@example.org/", "http://127.1/", "https://example/", "https://x.local/",
-                    "https://example.org/é", "https://[fe80::1%25eth0]/", None, b"http://example.org/", 5):
+                    "https://example.org/é", "https://[fe80::1%25eth0]/", "http://example.org./",
+                    "https://Example.ORG../", None, b"http://example.org/", 5):
             with self.subTest(url=url):
                 with self.assertRaises(FetchURLError) as caught:
                     fetch_module.normalize_url(url)
@@ -108,7 +110,7 @@ class SpecTests(unittest.TestCase):
         spec = robot_module.url_spec("HTTPS://WWW.Example.org/a#b")
         self.assertEqual(spec, robot_module.FetchSpec(
             key="url|" + ACCEPT + "|https://www.example.org/a", url="https://www.example.org/a", accept=ACCEPT,
-            max_bytes=2_000_000, freshness=timedelta(hours=1), max_stale=timedelta(hours=24)))
+            max_bytes=500_000, freshness=timedelta(hours=1), max_stale=timedelta(hours=24)))
         with self.assertRaises(dataclasses.FrozenInstanceError):
             spec.url = "x"
         with self.assertRaises(FetchURLError):
@@ -144,6 +146,7 @@ class SpecTests(unittest.TestCase):
             (None, None), ("120", timedelta(seconds=120)), (" 120\t", timedelta(seconds=120)), ("0", timedelta(0)),
             ("9999999999", timedelta(seconds=9_999_999_999)), ("99999999999", None), ("-5", None), ("1.5", None),
             ("", None), ("abc", None), ("１２０", None), ("12 0", None),
+            ("+60", None), ("1_0", None), ("0x10", None),
             ("Wed, 25 Nov 2026 05:03:00 GMT", timedelta(minutes=30)),
             ("Wed, 25 Nov 2026 05:03:00", timedelta(minutes=30)),
             ("Wed, 25 Nov 2026 04:00:00 GMT", timedelta(0)),
@@ -221,7 +224,7 @@ class ClaimTests(unittest.TestCase):
         self.assertEqual(url, PAGE)
         self.assertEqual(sorted(kwargs), ["accept", "deny_networks", "max_bytes", "user_agent"])
         self.assertEqual(tuple(kwargs["deny_networks"]), ("192.0.2.0/24", "2001:db8::/32"))
-        self.assertEqual((kwargs["accept"], kwargs["max_bytes"]), (ACCEPT, 2_000_000))
+        self.assertEqual((kwargs["accept"], kwargs["max_bytes"]), (ACCEPT, 500_000))
         self.assertTrue(ua_ok(kwargs["user_agent"]))
 
     def test_task_columns_are_used(self):
@@ -262,7 +265,7 @@ class ClaimTests(unittest.TestCase):
     def test_cache_upsert_replaces_every_column(self):
         env = waiting_env(self, PAGE)
         env.fake.add(PAGE, result(PAGE, 200, {"Content-Type": "text/plain"}, b"one\n"),
-                     result(PAGE, 404, {}, b""))
+                     result(PAGE, 200, {"Content-Type": "text/html; charset=utf-8"}, b"<p>two</p>"))
         env.worker().run_once()
         with env.db() as con:
             con.execute("UPDATE fetch_cache SET last_error='x', last_error_at='y'")
@@ -272,8 +275,134 @@ class ClaimTests(unittest.TestCase):
         env.worker().run_once()
         cache = env.cache()[0]
         self.assertEqual((cache["status"], cache["content_type"], bytes(cache["content"]), cache["bytes"],
-                          cache["fetched_at"], cache["last_used_at"], cache["last_error"], cache["last_error_at"]),
-                         (404, None, b"", 0, "2026-11-25T06:33:00.000000Z", "2026-11-25T06:33:00.000000Z", None, None))
+                          cache["fetched_at"], cache["fresh_until"], cache["stale_until"], cache["last_used_at"],
+                          cache["last_error"], cache["last_error_at"]),
+                         (200, "text/html; charset=utf-8", b"<p>two</p>", 10, "2026-11-25T06:33:00.000000Z",
+                          "2026-11-25T07:33:00.000000Z", "2026-11-26T06:33:00.000000Z", "2026-11-25T06:33:00.000000Z",
+                          None, None))
+
+    def refresh(self, second):
+        env = waiting_env(self, PAGE)
+        env.fake.add(PAGE, result(PAGE, 200, {"Content-Type": "text/plain"}, b"one\n"), second)
+        env.worker().run_once()
+        env.settle()
+        env.clock.advance(7200)
+        env.deliver(request(M2, PAGE))
+        env.run()
+        self.assertTrue(env.worker().run_once())
+        return env
+
+    def test_404_and_410_replace_a_kept_copy(self):
+        for status in (404, 410):
+            with self.subTest(status=status):
+                env = self.refresh(result(PAGE, status, {"Content-Type": "text/html"}, b"<p>gone</p>"))
+                cache = env.cache()[0]
+                self.assertEqual((cache["status"], cache["content_type"], bytes(cache["content"]), cache["bytes"],
+                                  cache["fetched_at"], cache["last_error"]),
+                                 (status, "text/html", b"", 0, "2026-11-25T06:33:00.000000Z", None))
+                self.assertEqual(env.tasks(), [])
+
+    def test_other_statuses_keep_a_kept_copy(self):
+        for status in (403, 401, 400, 451, 418, 301, 204):
+            with self.subTest(status=status):
+                env = self.refresh(result(PAGE, status, {"Content-Type": "text/html"}, b"<p>no</p>"))
+                cache = env.cache()[0]
+                if status == 204:  # 2xx replaces
+                    self.assertEqual((cache["status"], cache["last_error"]), (204, None))
+                    continue
+                self.assertEqual((cache["status"], bytes(cache["content"]), cache["fetched_at"], cache["last_error"],
+                                  cache["last_error_at"]),
+                                 (200, b"one\n", "2026-11-25T04:33:00.000000Z", f"http_{status}",
+                                  "2026-11-25T06:33:00.000000Z"))
+                self.assertEqual(env.items(M2)[0]["state"], "ready")  # woken: the copy is usable
+                self.assertEqual([w["error"] for w in env.waits()], [f"http_{status}"])
+                self.assertEqual(env.tasks(), [])  # a demand task nobody waits for
+                host = env.hosts()[0]
+                self.assertEqual((host["consecutive_failures"], host["last_error"]), (0, f"http_{status}"))
+
+    def test_without_a_kept_copy_any_status_is_cached(self):
+        for status, stored in ((403, (403, b"", 0)), (301, (301, b"", 0))):
+            with self.subTest(status=status):
+                env = waiting_env(self, PAGE)
+                env.fake.add(PAGE, result(PAGE, status, {"Content-Type": "text/html"}, b"<p>no</p>"))
+                env.worker().run_once()
+                cache = env.cache()[0]
+                self.assertEqual((cache["status"], bytes(cache["content"]), cache["bytes"]), stored)
+        # An expired 2xx copy is not kept.
+        env = waiting_env(self, PAGE)
+        env.fake.add(PAGE, ok(PAGE), result(PAGE, 403, {}, b""))
+        env.worker().run_once()
+        env.settle()
+        env.clock.advance(24 * 3600)
+        env.deliver(request(M2, PAGE))
+        env.run()
+        env.worker().run_once()
+        self.assertEqual(env.cache()[0]["status"], 403)
+
+    def test_only_2xx_text_bodies_are_stored(self):
+        cases = [("image/gif", 200, b"GIF89a", b""), ("application/pdf", 200, b"%PDF", b""),
+                 ("text/plain", 200, b"t\n", b"t\n"), (None, 200, b"n\n", b"n\n"),
+                 ("application/xhtml+xml", 200, b"<p/>", b"<p/>"), ("text/html", 404, b"<p>x</p>", b"")]
+        for content_type, status, body, stored in cases:
+            with self.subTest(content_type=content_type, status=status):
+                env = waiting_env(self, PAGE)
+                headers = {} if content_type is None else {"Content-Type": content_type}
+                env.fake.add(PAGE, result(PAGE, status, headers, body))
+                env.worker().run_once()
+                cache = env.cache()[0]
+                self.assertEqual((cache["status"], cache["content_type"], bytes(cache["content"]), cache["bytes"]),
+                                 (status, content_type, stored, len(stored)))
+
+    def test_ipv6_host_is_stored_without_brackets(self):
+        url = "https://[2001:DB8::1]/x"
+        env = waiting_env(self, url)
+        self.assertEqual([(t["url"], t["host"]) for t in env.tasks()], [("https://[2001:db8::1]/x", "2001:db8::1")])
+        env.fake.add("https://[2001:db8::1]/x", fetch_module.FetchConnectError("x"))
+        env.worker().run_once()
+        self.assertEqual([(h["host"], r["host"]) for h, r in zip(env.hosts(), env.fetch_log())],
+                         [("2001:db8::1", "2001:db8::1")])
+
+
+class CacheCapTests(unittest.TestCase):
+    """The cap is applied in the result transaction, not only by the janitor."""
+
+    LATER = "https://z.example.org/1"  # its key sorts after PAGE's, so PAGE is claimed first
+
+    def env(self):
+        env = waiting_env(self, PAGE, self.LATER, toml="[robot]\ncache_max_bytes = 2_000_000")
+        add_cache(env, "https://a.example.org/", used=T0 - 2 * MINUTE, size=1_000_000)
+        add_cache(env, "https://b.example.org/", used=T0 - MINUTE, size=900_000)
+        return env
+
+    def test_exactly_the_cap_stays_then_the_oldest_goes(self):
+        env = self.env()
+        env.fake.add(PAGE, ok(PAGE, b"p" * 100_000)).add(self.LATER, ok(self.LATER, b"z"))
+        worker = env.worker()
+        self.assertTrue(worker.run_once())  # 2,000,000 bytes: at the cap, nothing evicted
+        self.assertEqual(sorted(c["url"] for c in env.cache()), ["https://a.example.org/", "https://b.example.org/",
+                                                                PAGE])
+        self.assertTrue(worker.run_once())  # one byte over: the least recently used row goes
+        self.assertEqual(sorted(c["url"] for c in env.cache()), ["https://b.example.org/", PAGE, self.LATER])
+        self.assertEqual(sum(c["bytes"] for c in env.cache()), 1_000_001)
+
+    def test_the_new_row_is_never_evicted(self):
+        env = self.env()
+        with env.db() as con:  # both old rows look more recently used than the new one
+            con.execute("UPDATE fetch_cache SET last_used_at = ?", (stamp(T0 + HOUR),))
+            con.execute("UPDATE fetch_cache SET bytes = 1_000_000, content = ?", (b"y" * 1_000_000,))
+        env.fake.add(PAGE, ok(PAGE, b"p" * 100))
+        env.worker().run_once()
+        self.assertEqual(sorted(c["url"] for c in env.cache()), ["https://b.example.org/", PAGE])
+
+    def test_non_text_results_take_no_space(self):
+        env = self.env()
+        with env.db() as con:
+            con.execute("UPDATE fetch_cache SET bytes = 1_000_000, content = ?", (b"y" * 1_000_000,))
+        env.fake.add(PAGE, result(PAGE, 200, {"Content-Type": "image/gif"}, b"G" * 100_000))
+        env.worker().run_once()
+        self.assertEqual(len(env.cache()), 3)  # 2,000,000 bytes plus an empty image row
+        self.assertEqual([(c["content_type"], c["bytes"]) for c in env.cache() if c["url"] == PAGE],
+                         [("image/gif", 0)])
 
 
 # ---------------------------------------------------------------------------
@@ -413,20 +542,82 @@ class BackoffTests(unittest.TestCase):
     def test_backoff_and_host_down_progression(self):
         env = waiting_env(self, PAGE)
         env.fake.add(PAGE, fetch_module.FetchConnectError("down"))
-        expected = [  # minutes after T0: claim time, next attempt, failures, host down until
-            (0, 1, 1, None), (1, 3, 2, None), (3, 7, 3, 4), (7, 15, 4, 9), (15, 31, 5, 19), (31, 61, 6, 39),
-            (61, 91, 7, 77), (91, 121, 8, 121)]
-        for claim, next_at, failures, down in expected:
+        # One earlier host failure from another key of the same host, so the run spans two keys.
+        with env.db() as con:
+            con.execute("INSERT INTO fetch_hosts (host, consecutive_failures, last_attempt_at, failure_key, "
+                        "failure_keys) VALUES ('www.example.org', 1, ?, 'other-key', 1)", (stamp(T0 - MINUTE),))
+        expected = [  # minutes after T0: claim time, next attempt, task attempts, host failures, host down until
+            (0, 1, 1, 2, None), (1, 3, 2, 3, 2), (3, 7, 3, 4, 5), (7, 15, 4, 5, 11), (15, 31, 5, 6, 23),
+            (31, 61, 6, 7, 47), (61, 91, 7, 8, 91), (91, 121, 8, 9, 121)]
+        for claim, next_at, attempts, failures, down in expected:
             with self.subTest(claim=claim):
                 env.clock.now = T0 + claim * MINUTE
                 self.assertTrue(env.worker().run_once())
                 task, host = env.tasks()[0], env.hosts()[0]
                 self.assertEqual(task["next_attempt_at"], stamp(T0 + next_at * MINUTE))
-                self.assertEqual((task["attempts"], task["last_error"]), (failures, "FetchConnectError"))
-                self.assertEqual((host["consecutive_failures"], host["down_until"]),
-                                 (failures, None if down is None else stamp(T0 + down * MINUTE)))
+                self.assertEqual((task["attempts"], task["last_error"]), (attempts, "FetchConnectError"))
+                self.assertEqual((host["consecutive_failures"], host["down_until"], host["failure_key"],
+                                  host["failure_keys"]),
+                                 (failures, None if down is None else stamp(T0 + down * MINUTE), "other-key", 2))
                 env.clock.now = T0 + next_at * MINUTE - MICRO
                 self.assertFalse(env.worker().run_once())
+
+    def test_one_key_never_marks_its_host_down(self):
+        for outcome, failures, code in ((fetch_module.FetchConnectError("x"), 4, "FetchConnectError"),
+                                        (result(PAGE, 503, {}), 4, "http_503"),
+                                        (result(PAGE, 500, {}), 0, "http_500")):
+            with self.subTest(code=code):
+                env = waiting_env(self, PAGE, OTHER)
+                env.fake.add(PAGE, outcome).add(OTHER, ok(OTHER))
+                with env.db() as con:  # OTHER is due after PAGE's fourth attempt, before its fifth (15 minutes)
+                    con.execute("UPDATE fetch_tasks SET next_attempt_at = ? WHERE url = ?",
+                                (stamp(T0 + 8 * MINUTE), OTHER))
+                for claim in (0, 1, 3, 7):
+                    env.clock.now = T0 + claim * MINUTE
+                    self.assertTrue(env.worker().run_once())
+                host = env.hosts()[0]
+                self.assertEqual((host["consecutive_failures"], host["down_until"], host["last_error"]),
+                                 (failures, None, code))
+                self.assertEqual((host["failure_key"], host["failure_keys"]),
+                                 (key_for(PAGE), 1) if failures else (None, 0))
+                env.clock.now = T0 + 8 * MINUTE
+                self.assertTrue(env.worker().run_once())  # the host is still claimable
+                self.assertEqual(env.fake.urls()[-1], OTHER)
+
+    def test_two_keys_mark_the_host_down(self):
+        env = waiting_env(self, PAGE, OTHER)
+        env.fake.add(PAGE, result(PAGE, 503, {})).add(OTHER, result(OTHER, 503, {}))
+        worker = env.worker()
+        self.assertEqual(worker.run_until_idle(), 2)  # OTHER (key order), then PAGE
+        host = env.hosts()[0]
+        self.assertEqual((host["consecutive_failures"], host["down_until"], host["failure_key"], host["failure_keys"]),
+                         (2, None, key_for(OTHER), 2))
+        env.clock.now = T0 + MINUTE
+        self.assertTrue(worker.run_once())
+        host = env.hosts()[0]
+        self.assertEqual((host["consecutive_failures"], host["down_until"]), (3, stamp(T0 + 2 * MINUTE)))
+        self.assertFalse(worker.run_once())  # the other task is due, but the host is down
+
+    def test_which_retries_are_host_failures(self):
+        counted = [fetch_module.FetchConnectError("x"), fetch_module.FetchTimeoutError("x"),
+                   fetch_module.FetchTLSError("x"), result(PAGE, 502, {}), result(PAGE, 503, {}),
+                   result(PAGE, 504, {})]
+        not_counted = [fetch_module.FetchProtocolError("x"), OSError("x"), ValueError("x"), result(PAGE, 429, {}),
+                       result(PAGE, 500, {}), result(PAGE, 501, {}), result(PAGE, 505, {}), result(PAGE, 599, {})]
+        for outcomes, failures in ((counted, 1), (not_counted, 0)):
+            for outcome in outcomes:
+                with self.subTest(outcome=outcome if isinstance(outcome, Exception) else outcome.status):
+                    env = waiting_env(self, PAGE)
+                    env.fake.add(PAGE, outcome)
+                    env.worker().run_once()
+                    self.assertEqual((env.tasks()[0]["attempts"], env.hosts()[0]["consecutive_failures"]),
+                                     (1, failures))
+
+    def test_a_cached_result_clears_the_run(self):
+        env = waiting_env(self, PAGE, OTHER)
+        env.fake.add(OTHER, fetch_module.FetchConnectError("x")).add(PAGE, ok(PAGE))
+        env.worker().run_until_idle()
+        self.assertEqual(tuple(env.hosts()[0])[1:3] + tuple(env.hosts()[0])[6:], (0, None, None, 0))
 
     def test_host_down_blocks_other_tasks_of_the_host(self):
         a1, a2, b1 = "https://a.example.org/1", "https://a.example.org/2", "https://b.example.org/1"
@@ -576,7 +767,7 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual({k: task[k] for k in ("key", "service", "url", "accept", "max_bytes", "host", "freshness",
                                                 "max_stale", "reason", "attempts", "next_attempt_at", "created_at")},
                          {"key": self.spec.key, "service": "url", "url": self.url, "accept": ACCEPT,
-                          "max_bytes": 2_000_000, "host": "feeds.example.org", "freshness": 3600, "max_stale": 86400,
+                          "max_bytes": 500_000, "host": "feeds.example.org", "freshness": 3600, "max_stale": 86400,
                           "reason": "schedule", "attempts": 1, "next_attempt_at": stamp(T0), "created_at": stamp(T0)})
 
     def test_a_fresh_demand_fetch_delays_the_schedule(self):
@@ -943,6 +1134,13 @@ class PruneFetchTests(unittest.TestCase):
         add_cache(env, "https://b.example.org/", stale=T0 + MICRO)
         self.assertEqual(self.prune(env, T0), {"cache": 1, "waits": 0, "tasks": 0, "hosts": 0, "fetch_log": 0})
         self.assertEqual([c["url"] for c in env.cache()], ["https://b.example.org/"])
+
+    def test_entries_from_the_future(self):
+        env = FetchEnv(self)
+        add_cache(env, "https://a.example.org/", fetched=T0)
+        add_cache(env, "https://b.example.org/", fetched=T0 + MICRO, stale=T0 + timedelta(days=1))
+        self.assertEqual(self.prune(env, T0)["cache"], 1)
+        self.assertEqual([c["url"] for c in env.cache()], ["https://a.example.org/"])
 
     def test_least_recently_used_over_the_cap(self):
         env = FetchEnv(self)
