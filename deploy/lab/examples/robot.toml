@@ -9,3 +9,6 @@ url_items = false           # web pages need the fetcher, which comes in a later
 
 [catalog]
 file = "catalog.tsv"
+# A url: target in catalog.tsv is shown to every user who asks for it (in
+# reply subjects and on the Source: line) and sent to the remote server.
+# Never put credentials in one: no tokens or keys in the path or query.

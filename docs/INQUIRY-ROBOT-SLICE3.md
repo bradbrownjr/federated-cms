@@ -85,7 +85,8 @@ CREATE INDEX IF NOT EXISTS fetch_tasks_host ON fetch_tasks(host);
 CREATE TABLE IF NOT EXISTS fetch_hosts (
     host TEXT PRIMARY KEY, consecutive_failures INTEGER NOT NULL DEFAULT 0,
     down_until TEXT, last_success_at TEXT, last_error TEXT,
-    last_attempt_at TEXT NOT NULL
+    last_attempt_at TEXT NOT NULL,
+    failure_key TEXT, failure_keys INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS fetch_log (started_at TEXT NOT NULL, host TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS fetch_log_started ON fetch_log(started_at);
@@ -103,7 +104,8 @@ CREATE INDEX IF NOT EXISTS robot_item_waits_key ON robot_item_waits(cache_key);
 | `fetch_cache` | `key` | the cache key (below) |
 | | `service` | the key's text before its first `\|` (`url`) |
 | | `url` | the normalised URL that was requested |
-| | `status`, `content_type`, `content` | `FetchResult.status`, `.content_type` (may be NULL), `.content` |
+| | `status`, `content_type` | `FetchResult.status`, `.content_type` (may be NULL) |
+| | `content` | `FetchResult.content` when the status is 200 to 299 and the media type is text ([Fetch items](#fetch-items)); otherwise empty (`b""`), since no reply reads it |
 | | `bytes` | `len(content)` |
 | | `fetched_at` | the worker's clock when the result transaction opened, not `FetchResult.fetched_at` |
 | | `fresh_until`, `stale_until` | `fetched_at` plus the task's `freshness`, plus its `max_stale` |
@@ -114,13 +116,22 @@ CREATE INDEX IF NOT EXISTS robot_item_waits_key ON robot_item_waits(cache_key);
 | | `attempts` | claims so far; drives the backoff |
 | | `last_error` | the error code of the latest failed attempt |
 | `fetch_hosts` | `last_attempt_at` | the time of the latest result transaction for that host |
+| | `consecutive_failures` | host failures (below) since the host's last cached result |
+| | `failure_key`, `failure_keys` | the key of the first host failure in that run, and how many distinct keys the run holds, counted up to 2; NULL and 0 after a cached result |
 | `fetch_log` | one row per claim | `started_at` the claim time, `host` the task's host |
 | `robot_item_waits` | one row per item and key it waits for | `error`: NULL, or the error code of a failed attempt for that key while the item waited |
 
 An **error code** is the class name of the exception `fetch` raised
 (`FetchTimeoutError`, `FetchAddressError`, `OSError` ...) or
-`http_<status>` for a 429 or 5xx result (`http_503`). Codes never hold
-exception messages, URLs or content.
+`http_<status>` for a status result that is retried (`http_503`,
+`http_403`; see [3. Result](#3-result)). Codes never hold exception
+messages, URLs or content.
+
+A **host failure** is a retry whose code is `FetchConnectError`,
+`FetchTimeoutError`, `FetchTLSError`, `http_502`, `http_503` or
+`http_504` (`HOST_FAILURES`). Other retries (429, 500, 501, 505 to 599, a
+kept copy's 4xx, protocol errors, `OSError` ...) say something about one
+address, not the host, and leave the host's failure count alone.
 
 ### Migration from slice 2
 
@@ -172,6 +183,13 @@ gains, in the place of the `text:` file checks:
 | --- | --- |
 | `invalid URL` | `fetch.normalize_url(<the URL>)` raises `FetchURLError` (this includes an empty URL, a port other than 80 or 443, `localhost`, userinfo) |
 
+**Never put credentials in a `url:` target** (an access token in the
+query, a key in the path): the URL is a reply subject for every user who
+asks, appears on the `Source:` line, and is sent to the remote server.
+Userinfo (`user:password@`) is refused as `invalid URL`; other secrets
+cannot be detected. `deploy/lab/examples/robot.toml` repeats this
+warning.
+
 A URL entry loads as `CatalogEntry(id, category, target, description,
 text="")`, `target` being the row's field unchanged (`url:` included).
 `TARGET` values starting with `URL:` or any other prefix stay `invalid
@@ -196,7 +214,7 @@ All in `federated_cms.robot`.
 
 ```python
 URL_ACCEPT = "text/html,application/xhtml+xml,text/plain;q=0.9,text/*;q=0.8"
-URL_MAX_BYTES = 2_000_000
+URL_MAX_BYTES = 500_000
 URL_FRESHNESS = timedelta(hours=1)
 URL_MAX_STALE = timedelta(hours=24)
 FETCH_CONCURRENCY = 4
@@ -210,6 +228,10 @@ FETCH_LOG_RETENTION = timedelta(hours=24)
 HOST_RETENTION = timedelta(days=7)
 PERMANENT_ERRORS = frozenset({"FetchURLError", "FetchAddressError", "FetchRedirectError",
                               "FetchTooLargeError", "FetchEncodingError", "FetchConfigError"})
+HOST_FAILURES = frozenset({"FetchConnectError", "FetchTimeoutError", "FetchTLSError",
+                           "http_502", "http_503", "http_504"})
+EXTRACT_MEMO = 32
+FETCH_THREAD_STEPS = 8
 
 @dataclass(frozen=True)
 class FetchSpec:
@@ -333,13 +355,16 @@ after it:
 
    | | Condition | Result |
    | --- | --- | --- |
-   | a | an entry exists, and `now < fresh_until` or `fetched_at >= ` the item's `created_at` | answer from the entry, **fresh** |
+   | a | an entry exists with `fetched_at <= now`, and `now < fresh_until` or `fetched_at >= ` the item's `created_at` | answer from the entry, **fresh** |
    | b | `error` is in `PERMANENT_ERRORS` | entry usable: answer, **stale**; else the reply for that error |
    | c | `error` is another code and the entry is usable | answer, **stale** |
    | d | `now >= deadline` | entry usable: answer, **stale**; else the `try later` reply |
    | e | otherwise | **need** the fetch |
 
-   An entry is **usable** when it exists and `now < stale_until`.
+   An entry is **usable** when it exists and `fetched_at <= now <
+   stale_until`. An entry stamped later than `now` (the clock went back)
+   is neither fresh nor usable: the item needs a fetch, whose result
+   replaces it.
 5. Answering from an entry: status outside 200 to 299 gives the `HTTP`
    reply; a media type that is not text gives the `not text` reply;
    otherwise the content reply, built from `plaintext`:
@@ -353,12 +378,30 @@ after it:
    ```
 
    with `extract`'s defaults (width 69, `max_chars` 12,000,
-   `max_input_bytes` 2,000,000), so a long page is cut at 12,000
+   `max_input_bytes` 2,000,000; the content is at most `URL_MAX_BYTES`,
+   500,000, for URL specs), so a long page is cut at 12,000
    characters with the extractor's note (`[Truncated: the full text is
    longer than this reply.]`). The **media type** is the stored
    `content_type` up to its first `;`, stripped and lower-cased. It is
    text when the stored `content_type` is NULL, or the media type starts
    with `text/` or is `application/xhtml+xml`.
+
+   **Extraction is memoised.** `plaintext.extract` is called through the
+   `plaintext` module (so tests can count calls). Each `Robot` keeps the
+   `Document`s it extracted in a dict keyed by `(key, fetched_at,
+   content_type)` of the entry, holding at most `EXTRACT_MEMO` (32)
+   entries; adding one more drops the oldest added. A hit skips
+   `extract`; the title cut and `render` still run. So N items answered
+   from one entry extract it once, and a refetch (new `fetched_at`)
+   extracts again.
+
+   **Budget.** The item lease is the slice 1 60 seconds. Extracting
+   500,000 bytes, the most a URL spec fetches, took at most 1.7 seconds
+   in measurements on the development machine (12 cores; tables and
+   deeply nested tags were slowest; plain text 0.14 seconds), so one
+   item stays well inside its lease. Hardware 10 times slower would still
+   finish in about 17 seconds (an estimate, not measured). At most one
+   extraction runs per item claim, and the memo removes repeats.
 6. A **need** with `steps >= MAX_STEPS` gets the internal error reply
    instead (`error_class=steps` in the `item_error` event).
 
@@ -378,11 +421,13 @@ key = ?`.
 
 For a **need**, in order:
 
-1. If the cache row for the key now exists with `fresh_until > now`: set
+1. If the cache row for the key now exists with `fetched_at <= now <
+   fresh_until`: set
    the item `state='ready'`, `attempts=0`, `steps=steps+1`, lease cleared.
    (A fetch finished while the item was deciding.)
 2. Else, if the account's replies today (`kind != 'notice'`, as in the
-   slice 1 limits) plus one exceed `messages_per_day`: set the item
+   slice 1 limits), plus its other items in `state='waiting'` (each will
+   become one reply), plus one, exceed `messages_per_day`: set the item
    `state='limited'`, `finished_at=now`, lease cleared, and delete its
    wait rows. Nothing is fetched for an account that cannot receive the
    answer.
@@ -522,19 +567,27 @@ result is discarded. Otherwise, by outcome:
 
 | Outcome | When |
 | --- | --- |
-| **cached** | a `FetchResult` with a status other than 429 and 500 to 599 |
-| **retry** | a `FetchResult` with status 429 or 500 to 599 (code `http_<status>`); or an exception whose class name is not in `PERMANENT_ERRORS` (code: the class name) |
+| **cached** | a `FetchResult` with a status other than 429 and 500 to 599, except as in the next row |
+| **retry** | a `FetchResult` with status 429 or 500 to 599; or, when the key has a **kept copy** (a cache row with status 200 to 299 and `fetched_at <= now < stale_until`), a status outside 200 to 299 other than 404 and 410 (code `http_<status>` for both); or an exception whose class name is not in `PERMANENT_ERRORS` (code: the class name) |
 | **failed** | an exception whose class name is in `PERMANENT_ERRORS` |
+
+So only 404 and 410 replace a good copy: a 403, 401, 451 or 3xx answer
+to a refresh keeps the copy, and items get it stale with its marker.
 
 **Cached:**
 
 1. Upsert the cache row with every column from the table above,
    `last_error` and `last_error_at` NULL.
-2. Delete the task.
-3. Host row: `consecutive_failures=0`, `down_until=NULL`,
-   `last_success_at=now`, `last_error=NULL`, `last_attempt_at=now`
-   (inserted when absent).
-4. Wake: take the ids of items with a wait row for the key, delete the
+2. **Cache cap:** while `SUM(bytes)` of the cache is over
+   `config.cache_max_bytes`, delete the row with the smallest
+   `(last_used_at, key)` other than the row just written. A total equal
+   to the cap is kept. The janitor applies the same rule hourly; this
+   step keeps the cache within the cap between janitor runs.
+3. Delete the task.
+4. Host row: `consecutive_failures=0`, `down_until=NULL`,
+   `last_success_at=now`, `last_error=NULL`, `last_attempt_at=now`,
+   `failure_key=NULL`, `failure_keys=0` (inserted when absent).
+5. Wake: take the ids of items with a wait row for the key, delete the
    wait rows for the key, then set `state='ready'` for each of those
    items that has `state='waiting'` and no wait row left.
 
@@ -544,8 +597,8 @@ result is discarded. Otherwise, by outcome:
    `last_error_at=now`.
 2. `UPDATE robot_item_waits SET error = code WHERE cache_key = ?`.
 3. Wake: for **failed**, every item with `state='waiting'` and a wait row
-   for the key becomes `ready`; for **retry**, the same, but only when a
-   cache row for the key has `stale_until > now`.
+   for the key becomes `ready`; for **retry**, the same, but only when the
+   key's cache row is usable (`fetched_at <= now < stale_until`).
 4. Task (its `reason` as stored when this transaction opened, which an
    item may have changed to `demand` during the fetch): for **failed**
    with `reason='demand'`, delete it. Otherwise, if
@@ -558,13 +611,20 @@ result is discarded. Otherwise, by outcome:
    backoff(attempts)`; for a retry from an HTTP result, `delay =
    max(backoff(attempts), min(retry_after(headers.get("retry-after"),
    now) or 0, RETRY_AFTER_MAX))`.
-5. Host row (inserted when absent with `consecutive_failures=0`):
-   `last_error=code`, `last_attempt_at=now`. For **retry** also
-   `consecutive_failures = consecutive_failures + 1` and, when that is at
-   least `HOST_DOWN_AFTER`, `down_until = now + min(2 ** (consecutive_failures
-   - 3) minutes, BACKOFF_MAX)`; below it, `down_until` NULL. **Failed**
-   does not change `consecutive_failures` or `down_until` (the address,
-   not the host, is the problem).
+5. Host row (inserted when absent with `consecutive_failures=0`,
+   `failure_keys=0`): `last_error=code`, `last_attempt_at=now`. For a
+   **host failure** (`code` in `HOST_FAILURES`) also:
+   - when `consecutive_failures` was 0: `failure_key = key`,
+     `failure_keys = 1`; otherwise, when `key != failure_key`:
+     `failure_keys = 2`;
+   - `consecutive_failures = consecutive_failures + 1`;
+   - when that is at least `HOST_DOWN_AFTER` **and** `failure_keys = 2`:
+     `down_until = now + min(2 ** (consecutive_failures - 3) minutes,
+     BACKOFF_MAX)`; otherwise `down_until` NULL.
+
+   Any other retry, and **failed**, change none of these four columns.
+   One address failing alone never marks its host down; its own task
+   backs off instead.
 
 Then `fault("fetch_result.inside")`, `COMMIT`, `fault("fetch_result.after")`,
 and log `event=fetch`.
@@ -590,7 +650,12 @@ against no account limit. An item that finds the prefetched copy fresh
 is answered from it without a fetch. Removing an entry from the catalog,
 or setting `prefetch_minutes = 0`, and restarting stops its prefetch: no
 new task is scheduled, and a task already retrying is deleted at its next
-result (step 4 above), after at most one more fetch.
+result (step 4 above), after at most one more fetch. That extra fetch is
+deliberate: a worker cannot tell a task whose entry was removed from a
+task another worker (or another process with a newer configuration)
+scheduled, so it does not delete unknown `schedule` tasks before
+fetching them. The case heals itself after one fetch, and a removed
+entry can therefore be fetched once more after a restart.
 
 ## Janitor
 
@@ -611,7 +676,8 @@ naive `now`, opens, commits and rolls back nothing, and returns
 `{"cache": n, "waits": n, "tasks": n, "hosts": n, "fetch_log": n}`, the
 rows deleted by each step, in this order:
 
-1. `cache`: rows with `stale_until <= now`; then, while `SUM(bytes)` is
+1. `cache`: rows with `stale_until <= now` or `fetched_at > now`; then,
+   while `SUM(bytes)` is
    over `cache_max_bytes`, the row with the smallest `(last_used_at,
    key)`.
 2. `waits`: wait rows whose item is not in state `ready`, `processing`
@@ -656,13 +722,32 @@ bytes until it has been dispatched (slice 2 then stores nothing, outcome
 - Without `--once`: when `config.contact` is set, start
   `FETCH_CONCURRENCY` daemon threads named `fcms-fetch-1` to
   `fcms-fetch-4`, each with its own `FetchWorker`, before the main loop.
-  Each thread repeats: call `run_until_idle()` (an `Exception` is logged
-  as `event=run_error` and the loop goes on), then `stop.wait(1)` on a
-  shared `threading.Event`; it ends when that wait returns `True`. So
-  every thread runs at least one pass. The main thread runs the `Robot`
-  loop of slice 1 unchanged (`time.sleep(1)` between passes). On
-  `KeyboardInterrupt` it sets the event, joins every fetch thread, and
-  returns 0. Fetch threads never call `time.sleep`.
+  Each thread repeats:
+  1. `n = worker.run_until_idle(max_steps=FETCH_THREAD_STEPS)` (8); an
+     `Exception` is logged as `event=run_error` and counts as `n = 0`;
+  2. if the shared `threading.Event` `stop` is set, end;
+  3. if `n < FETCH_THREAD_STEPS`, `stop.wait(1)`, and end when it returns
+     `True`; with `n` equal to 8 there may be more work, so go round at
+     once.
+
+  So every thread runs at least one pass, and no thread starts a pass
+  after `stop` is set and it has finished its current one. The main
+  thread runs the `Robot` loop of slice 1 unchanged (`time.sleep(1)`
+  between passes). On `KeyboardInterrupt` it sets `stop`, joins every
+  fetch thread, and returns 0. Fetch threads never call `time.sleep`.
+- **SIGTERM** takes the same path: before starting threads, `run`
+  without `--once` calls `previous = signal.signal(signal.SIGTERM,
+  handler)` with a handler that raises `KeyboardInterrupt` (in the main
+  thread, where Python runs signal handlers), and calls
+  `signal.signal(signal.SIGTERM, previous)` before returning. `--once`
+  installs no handler.
+- **How long stop takes:** after `stop` is set, each thread finishes at
+  most its current pass of 8 steps. A step is one claim, one fetch and
+  two short transactions; the fetch is bounded by the fetcher's 30-second
+  total timeout (`fetch(total_timeout=30.0)`). So shutdown waits at most
+  about 8 x 30 = 240 seconds when every fetch runs to its timeout, and
+  about 1 second when the threads are idle. A service manager's stop
+  timeout should allow for that (systemd's default is 90 seconds).
 - Every `FetchWorker` built here, in either mode, gets `scheduled=
   prefetch_schedule(config)` ([Catalog prefetch](#catalog-prefetch)).
 
@@ -746,18 +831,20 @@ Made for this contract on 2026-12-02, against INQUIRY-ROBOT.md:
    URL>`, shared by URL items and `url:` entries.
 5. **URL freshness 1 hour and `max_stale` 24 hours, fixed**; per-service
    overrides in config come later.
-6. **Every final status except 429 and 5xx is cached**, so a 404 costs
+6. **Every final status except 429 and 5xx is cached** (but see 30), so a 404 costs
    one fetch an hour. The user sees non-2xx and non-text answers as
    errors (`HTTP <s>`, `not text`); only the status number is echoed.
 7. **The cache time is the worker's clock**, not `FetchResult.fetched_at`,
    so freshness and age use one clock.
 8. **Retry or fail.** 429, 5xx and network-class errors are retried with
    backoff; URL, address, redirect, size, encoding and argument errors
-   fail at once for demand tasks. Only retries count against a host.
+   fail at once for demand tasks. Only some retries count against a
+   host (29).
 9. **Backoff** 1, 2, 4 ... minutes, at most 30, from the task's attempts;
    `Retry-After` (seconds or HTTP date) can lengthen it up to 60 minutes.
-   A host is down after 3 consecutive retryable failures, for 1, 2, 4 ...
-   minutes up to 30; one cached result clears it.
+   A host is down after 3 consecutive host failures from at least two
+   keys (29), for 1, 2, 4 ... minutes up to 30; one cached result clears
+   it.
 10. **Stale answers come at the first failed attempt**, not at the
     deadline, with the wording of `format_nws_error` (`<host>
     unavailable, try later.`, `Older copy follows, age N min.`). The
@@ -813,6 +900,29 @@ Made for this contract on 2026-12-02, against INQUIRY-ROBOT.md:
     ` (cached 5h)` or ` (cached 3d)`: minutes under 2 hours, hours under
     48 hours, then days, always rounded down. A long label is shortened to
     keep the marker within 80 characters. Fresh replies carry no marker.
+
+27. **URL pages are fetched up to 500,000 bytes** (`URL_MAX_BYTES`), and
+    each `Robot` memoises extraction per cache entry, so many items for
+    one page extract it once and a 500 KB page extracts in under 2
+    seconds of its 60-second lease (measured; see Fetch items).
+28. **An account's waiting items count against `messages_per_day`**
+    before a fetch is queued, so one account cannot queue more fetches
+    than it can receive replies for.
+29. **Only network errors and 502, 503, 504 count against a host**, and
+    a host is marked down only when its failures come from at least two
+    cache keys. One broken address backs off alone.
+30. **Only 404 and 410 replace a good copy.** Other non-2xx answers to a
+    refresh are retries; the old copy is served stale with its marker.
+31. **A cache entry stamped in the future is ignored** by items and
+    deleted by the janitor, so a clock stepping back cannot pin an entry
+    as fresh.
+32. **SIGTERM stops `run` like Ctrl-C**, and fetch threads check `stop`
+    every 8 steps; the stop time is bounded by 8 fetch timeouts.
+33. **The cache cap holds after every cached result**, not only hourly,
+    and only 2xx text bodies are stored; other results keep their status
+    and type with empty content.
+34. **A removed prefetch entry may be fetched once more** after a
+    restart (see Catalog prefetch).
 
 ## Open questions
 
