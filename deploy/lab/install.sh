@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Install the Federated CMS lab as systemd user services under
-# ~/.local/share/fcms-lab. Safe to run again. Needs git, python3 3.11+,
-# curl and ss; no root (run `loginctl enable-linger` once so the services
+# ~/.local/share/fcms-lab. Safe to run again. Needs git, python3 3.11+
+# with venv (Debian: python3-venv), curl and ss; no root (run `loginctl enable-linger` once so the services
 # keep running after logout).
 set -euo pipefail
 
@@ -35,7 +35,9 @@ examples="$home/federated-cms/deploy/lab/examples"
 [ -f "$home/catalog.tsv" ] || cp "$examples/catalog.tsv" "$home/catalog.tsv"
 mkdir -p "$home/files"
 [ -f "$home/files/node-info.txt" ] || cp "$examples/files/node-info.txt" "$home/files/"
-PYTHONPATH="$home/federated-cms/src" python3 -m federated_cms.robot check --config "$home/robot.toml" ||
+"$home/federated-cms/deploy/lab/venv.sh" "$home/federated-cms" "$home/venv"
+PYTHONPATH="$home/federated-cms/src" "$home/venv/bin/python" -m federated_cms.robot check \
+    --config "$home/robot.toml" ||
     { echo "Fix $home/robot.toml, then run this again."; exit 1; }
 
 mkdir -p "$HOME/.config/systemd/user"
