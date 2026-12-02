@@ -231,7 +231,7 @@ PERMANENT_ERRORS = frozenset({"FetchURLError", "FetchAddressError", "FetchRedire
 HOST_FAILURES = frozenset({"FetchConnectError", "FetchTimeoutError", "FetchTLSError",
                            "http_502", "http_503", "http_504"})
 EXTRACT_MEMO = 32
-FETCH_THREAD_STEPS = 8
+FETCH_THREAD_STEPS = 1
 
 @dataclass(frozen=True)
 class FetchSpec:
@@ -723,15 +723,16 @@ bytes until it has been dispatched (slice 2 then stores nothing, outcome
   `FETCH_CONCURRENCY` daemon threads named `fcms-fetch-1` to
   `fcms-fetch-4`, each with its own `FetchWorker`, before the main loop.
   Each thread repeats:
-  1. `n = worker.run_until_idle(max_steps=FETCH_THREAD_STEPS)` (8); an
-     `Exception` is logged as `event=run_error` and counts as `n = 0`;
+  1. `n = worker.run_until_idle(max_steps=FETCH_THREAD_STEPS)` (1, so
+     one step: at most one claim and one fetch); an `Exception` is logged
+     as `event=run_error` and counts as `n = 0`;
   2. if the shared `threading.Event` `stop` is set, end;
-  3. if `n < FETCH_THREAD_STEPS`, `stop.wait(1)`, and end when it returns
-     `True`; with `n` equal to 8 there may be more work, so go round at
-     once.
+  3. if `n < FETCH_THREAD_STEPS` (nothing was claimable), `stop.wait(1)`,
+     and end when it returns `True`; with `n` equal to 1 there may be
+     more work, so go round at once.
 
-  So every thread runs at least one pass, and no thread starts a pass
-  after `stop` is set and it has finished its current one. The main
+  So every thread runs at least one step, and checks `stop` after every
+  step. The main
   thread runs the `Robot` loop of slice 1 unchanged (`time.sleep(1)`
   between passes). On `KeyboardInterrupt` it sets `stop`, joins every
   fetch thread, and returns 0. Fetch threads never call `time.sleep`.
@@ -741,13 +742,18 @@ bytes until it has been dispatched (slice 2 then stores nothing, outcome
   thread, where Python runs signal handlers), and calls
   `signal.signal(signal.SIGTERM, previous)` before returning. `--once`
   installs no handler.
-- **How long stop takes:** after `stop` is set, each thread finishes at
-  most its current pass of 8 steps. A step is one claim, one fetch and
-  two short transactions; the fetch is bounded by the fetcher's 30-second
-  total timeout (`fetch(total_timeout=30.0)`). So shutdown waits at most
-  about 8 x 30 = 240 seconds when every fetch runs to its timeout, and
-  about 1 second when the threads are idle. A service manager's stop
-  timeout should allow for that (systemd's default is 90 seconds).
+- **How long stop takes: at most 45 seconds.** After `stop` is set, each
+  fetch thread finishes at most the step it is in: a claim transaction
+  and a result transaction, each waiting at most the store's 5-second
+  SQLite busy timeout (`sqlite3.connect(timeout=5)` in `store.py`), and
+  one fetch, bounded by the fetcher's 30-second total timeout
+  (`fetch(total_timeout=30.0)`): 5 + 30 + 5 = 40 seconds. Fetch threads
+  never extract pages; extraction runs in the main thread's `Robot`,
+  where `KeyboardInterrupt` arrives between bytecodes, so it adds no
+  wait, but a main thread inside one SQLite call finishes that call
+  before it can set `stop` (up to 5 seconds): 5 + 40 = 45. Threads that are idle end within 1 second
+  (`stop.wait(1)`). The lab unit sets `TimeoutStopSec=60`, above this
+  bound.
 - Every `FetchWorker` built here, in either mode, gets `scheduled=
   prefetch_schedule(config)` ([Catalog prefetch](#catalog-prefetch)).
 
@@ -917,7 +923,8 @@ Made for this contract on 2026-12-02, against INQUIRY-ROBOT.md:
     deleted by the janitor, so a clock stepping back cannot pin an entry
     as fresh.
 32. **SIGTERM stops `run` like Ctrl-C**, and fetch threads check `stop`
-    every 8 steps; the stop time is bounded by 8 fetch timeouts.
+    after every step, so stopping takes at most one fetch timeout plus
+    two SQLite busy waits, 45 seconds, inside systemd's stop timeout.
 33. **The cache cap holds after every cached result**, not only hourly,
     and only 2xx text bodies are stored; other results keep their status
     and type with empty content.

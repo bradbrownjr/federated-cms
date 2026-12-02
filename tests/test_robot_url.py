@@ -1488,7 +1488,7 @@ class CommandLineTests(unittest.TestCase):
                     after_stop[name] += 1
                     if after_stop[name] > 50:
                         return 0  # lets a thread that ignores stop reach stop.wait, so the test ends
-            return 8  # always a full pass: there may be more work
+            return 1  # always a full step: there may be more work
         with patch("federated_cms.robot.threading.Event", RecordingEvent), \
                 patch("federated_cms.robot.FetchWorker.run_until_idle", autospec=True, side_effect=busy), \
                 patch("federated_cms.robot.signal.signal", return_value=None), \
@@ -1496,8 +1496,8 @@ class CommandLineTests(unittest.TestCase):
             code, _, _ = self.call(["run", "--config", str(BASIC), "--database", str(self.database)])
         self.assertEqual(code, 0)
         self.assertEqual(len(stops), 1)
-        self.assertEqual(arguments, {((), (("max_steps", 8),))})
-        self.assertLessEqual(max(after_stop.values(), default=0), 1)  # at most the pass already started
+        self.assertEqual(arguments, {((), (("max_steps", 1),))})
+        self.assertLessEqual(max(after_stop.values(), default=0), 1)  # at most the step already started
 
     def test_once_reports_a_failing_fetch_pass(self):
         with patch("federated_cms.robot.FetchWorker.run_until_idle", side_effect=ValueError("secret-detail")):
