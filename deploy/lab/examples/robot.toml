@@ -3,9 +3,11 @@
 [node]
 name = "N0CALL-10"          # this node's callsign
 service_address = "FCMS"    # where users send native commands
+# contact = "sysop@example.org"  # required for url_items and url: entries;
+#                                # sent in the fetcher's User-Agent
 
 [robot]
-url_items = false           # web pages need the fetcher, which comes in a later slice
+url_items = false           # true lets users request web pages; needs node.contact
 
 [catalog]
 file = "catalog.tsv"

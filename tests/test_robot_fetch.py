@@ -1155,6 +1155,22 @@ class PruneFetchTests(unittest.TestCase):
         self.assertEqual(self.prune(env, T0, 1_799_999)["cache"], 1)
         self.assertEqual([c["url"] for c in env.cache()], ["https://a.example.org/"])
 
+    def test_cap_cost_does_not_grow_with_evictions(self):
+        # Each statement over fetch_cache scans the table, inside the write lock:
+        # evicting twenty entries must take no more statements than evicting two.
+        counts = []
+        for evicted in (2, 20):
+            env = FetchEnv(self)
+            for index in range(evicted):
+                add_cache(env, "https://e%d.example.org/" % index, used=T0, size=1_000)
+            add_cache(env, "https://keep.example.org/", used=T0 + MINUTE, size=1_000)
+            with env.db() as con:
+                statements = traced(
+                    con, lambda: robot_module.prune_fetch(con, T0, cache_max_bytes=1_000))
+            self.assertEqual([c["url"] for c in env.cache()], ["https://keep.example.org/"])
+            counts.append(statements.count("SELECT"))
+        self.assertEqual(counts[0], counts[1])
+
     def test_waits_tasks_hosts_log(self):
         env = waiting_env(self, "https://w.example.org/")
         waiting = env.items(M1)[0]["id"]

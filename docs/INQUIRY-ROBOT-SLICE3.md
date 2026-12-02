@@ -739,19 +739,21 @@ bytes until it has been dispatched (slice 2 then stores nothing, outcome
 - **SIGTERM** takes the same path: before starting threads, `run`
   without `--once` calls `previous = signal.signal(signal.SIGTERM,
   handler)` with a handler that raises `KeyboardInterrupt` (in the main
-  thread, where Python runs signal handlers), and calls
-  `signal.signal(signal.SIGTERM, previous)` before returning. `--once`
+  thread, where Python runs signal handlers). When stopping, it sets
+  SIGTERM to `signal.SIG_IGN` while it joins the fetch threads, then
+  calls `signal.signal(signal.SIGTERM, previous)` before returning. `--once`
   installs no handler.
-- **How long stop takes: at most 45 seconds.** After `stop` is set, each
-  fetch thread finishes at most the step it is in: a claim transaction
-  and a result transaction, each waiting at most the store's 5-second
+- **How long stop takes: at most 50 seconds.** After `stop` is set, each
+  fetch thread finishes at most the step it is in: a schedule
+  transaction, a claim transaction and a result transaction, each waiting at most the store's 5-second
   SQLite busy timeout (`sqlite3.connect(timeout=5)` in `store.py`), and
   one fetch, bounded by the fetcher's 30-second total timeout
-  (`fetch(total_timeout=30.0)`): 5 + 30 + 5 = 40 seconds. Fetch threads
+  (`fetch(total_timeout=30.0)`): 5 + 5 + 30 + 5 = 45 seconds. Fetch threads
   never extract pages; extraction runs in the main thread's `Robot`,
   where `KeyboardInterrupt` arrives between bytecodes, so it adds no
   wait, but a main thread inside one SQLite call finishes that call
-  before it can set `stop` (up to 5 seconds): 5 + 40 = 45. Threads that are idle end within 1 second
+  before it can set `stop` (up to 5 seconds): 5 + 45 = 50. A second
+  SIGTERM while the threads finish is ignored. Threads that are idle end within 1 second
   (`stop.wait(1)`). The lab unit sets `TimeoutStopSec=60`, above this
   bound.
 - Every `FetchWorker` built here, in either mode, gets `scheduled=
@@ -924,7 +926,7 @@ Made for this contract on 2026-12-02, against INQUIRY-ROBOT.md:
     as fresh.
 32. **SIGTERM stops `run` like Ctrl-C**, and fetch threads check `stop`
     after every step, so stopping takes at most one fetch timeout plus
-    two SQLite busy waits, 45 seconds, inside systemd's stop timeout.
+    four SQLite busy waits, 50 seconds, inside systemd's stop timeout.
 33. **The cache cap holds after every cached result**, not only hourly,
     and only 2xx text bodies are stored; other results keep their status
     and type with empty content.

@@ -474,6 +474,30 @@ class UrlItemTests(unittest.TestCase):
             self.assertEqual(calls, [T0, T0 + 2 * HOUR])
             self.assertEqual(len(env.outbox()), 4)
 
+    def test_store_error_leaves_the_item_for_a_retry(self):
+        # A transient database error is not the user's fault: no error reply,
+        # the item is not failed, and the next run answers it.
+        env = self.env
+        env.fake.add(URL_PAGE, "page.http")
+        env.deliver(request(M1, URL_PAGE))
+        robot, worker = env.robot(), env.worker()
+        robot.run_until_idle()
+        worker.run_until_idle()
+        real = robot_module.Robot._fetch_item
+
+        def unavailable(self, *args, **kwargs):
+            raise robot_module.StoreUnavailable("database unavailable")
+        with patch.object(robot_module.Robot, "_fetch_item", unavailable):
+            with self.assertRaises(robot_module.StoreUnavailable):
+                robot.run_until_idle()
+        self.assertNotEqual(env.items(M1)[0]["state"], "failed")
+        self.assertEqual(env.outbox(), [])
+        self.assertIs(robot_module.Robot._fetch_item, real)
+        env.clock.advance(120)  # past the lease
+        robot.run_until_idle()
+        self.assertEqual(env.items(M1)[0]["state"], "done")
+        self.assertEqual(len(env.outbox()), 1)
+
     def test_request_waits_then_fetch_then_reply(self):
         env = self.env
         env.fake.add(URL_PAGE, "page.http")
@@ -1456,8 +1480,9 @@ class CommandLineTests(unittest.TestCase):
             code, _, _ = self.call(["run", "--config", str(BASIC), "--database", str(self.database)])
             joined = [t.name for t in threading.enumerate() if t.name.startswith("fcms-fetch-")]
         self.assertEqual((code, joined), (0, []))
-        self.assertEqual([signum for signum, _ in installed], [signal.SIGTERM, signal.SIGTERM])
-        self.assertEqual(installed[1][1], "previous-handler")  # restored before returning
+        self.assertEqual([signum for signum, _ in installed], [signal.SIGTERM] * 3)
+        self.assertEqual(installed[1][1], signal.SIG_IGN)  # a second SIGTERM while threads finish
+        self.assertEqual(installed[2][1], "previous-handler")  # restored before returning
         with self.assertRaises(KeyboardInterrupt):
             installed[0][1](signal.SIGTERM, None)
 

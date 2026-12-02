@@ -998,7 +998,7 @@ class Robot:
                 spec, entry, subject, lines, kind, source = decision
             prepared = (self._prepare_reply(row, row['seq'], 1, subject, lines)
                         if subject is not None else None)
-        except sqlite3.Error:
+        except (sqlite3.Error, StoreUnavailable):
             raise
         except Exception as exc:
             failed = True
@@ -1192,16 +1192,28 @@ def _text_type(content_type):
 
 
 def _cap_cache(con, maximum, keep=None):
-    """Evict least recently used entries until the byte cap is met."""
-    count = 0
-    while con.execute('SELECT COALESCE(SUM(bytes),0) FROM fetch_cache').fetchone()[0] > maximum:
-        row = con.execute(
-            'SELECT key FROM fetch_cache WHERE key != ? ORDER BY last_used_at,key LIMIT 1',
-            (keep or '',),
-        ).fetchone()
-        if row is None:
+    """Evict least recently used entries until the byte cap is met.
+
+    Sizes come from length(content), which equals the bytes column but
+    SQLite answers from the record header without reading the BLOB's
+    overflow pages, so the cap costs one pass however many rows it evicts.
+    """
+    total = con.execute('SELECT COALESCE(SUM(length(content)),0) FROM fetch_cache').fetchone()[0]
+    if total <= maximum:
+        return 0
+    victims = []
+    rows = con.execute(
+        'SELECT key, length(content) FROM fetch_cache WHERE key != ? ORDER BY last_used_at,key',
+        (keep or '',),
+    )
+    for key, size in rows:
+        if total <= maximum:
             break
-        count += con.execute('DELETE FROM fetch_cache WHERE key=?', (row[0],)).rowcount
+        victims.append(key)
+        total -= size
+    count = 0
+    for key in victims:
+        count += con.execute('DELETE FROM fetch_cache WHERE key=?', (key,)).rowcount
     return count
 
 
@@ -1557,9 +1569,12 @@ def main(argv=None):
         return 0
     finally:
         stop.set()
-        for thread in threads:
-            thread.join()
-        signal.signal(signal.SIGTERM, previous)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        try:
+            for thread in threads:
+                thread.join()
+        finally:
+            signal.signal(signal.SIGTERM, previous)
 
 
 if __name__ == '__main__':
