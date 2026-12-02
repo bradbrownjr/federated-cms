@@ -21,7 +21,9 @@ an implementation pass.
 | `tests/fixtures/robot/slice1-database.sql` | a database written by the slice 1 code (`iterdump`), for the migration tests |
 | `tests/test_robot.py` | slice 1 tests; two were narrowed so they hold in both slices (see [Changes to slice 1 tests](#changes-to-slice-1-tests)) |
 
-Run: `PYTHONPATH=src python -m pytest -W error::ResourceWarning -W error::pytest.PytestUnraisableExceptionWarning tests/test_robot_qth.py tests/test_robot.py tests/test_robot_config.py tests/test_robot_b2f.py`
+Run, as CI does, with `unittest`:
+`PYTHONPATH=src python -W error::ResourceWarning -m unittest -v tests.test_robot_qth tests.test_robot tests.test_robot_config tests.test_robot_b2f`
+(or `python -m unittest discover -v` for the whole suite).
 
 ## Files
 
@@ -71,13 +73,15 @@ year is formatted explicitly (for example `f"{d.year:04d}"`).
 ### Migration from slice 1
 
 Slice 1 databases have no `robot_positions`. `initialize_schema` runs the
-whole script with `IF NOT EXISTS`, so the first `LabMailboxService` or
-`Robot` opened on a slice 1 database adds the table and index. No other
+whole script with `IF NOT EXISTS` (table and index alike), so the first
+`LabMailboxService` or `Robot` opened on a slice 1 database adds the table
+and index, a database that has the table but not the index gets the index,
+and reopening a slice 2 database keeps its positions. No other
 table changes, no row is written or changed, the `mid_salt` is kept, and
 no schema version is recorded. Inbox rows keep their state: a `QTH`
 message that slice 1 finished as `ignored`/`unsupported` stays that way
-and is never answered; a `QTH` message still `queued` is processed by
-slice 2 like any other.
+and is never answered; a `QTH` message still `queued`, or `processing`
+with an expired lease, is taken and processed by slice 2 like any other.
 
 ## Positions API
 
@@ -85,6 +89,7 @@ slice 2 like any other.
 POSITION_RETENTION = timedelta(days=90)
 POSITION_FUTURE_LIMIT = timedelta(minutes=60)
 PRUNE_INTERVAL = timedelta(hours=1)
+QTH_PER_HOUR = 60
 
 @dataclass(frozen=True)
 class Position:
@@ -109,14 +114,16 @@ when `now` is naive, before reading. It runs one `SELECT` for the row whose
 `account` equals `account` exactly (no case folding, no SSID stripping) and
 returns `None` when there is none or it is expired; otherwise a `Position`
 with the stored floats and both timestamps parsed back to aware UTC
-`datetime`s. It never writes, deletes, opens or commits a transaction.
+`datetime`s. It executes exactly one SQL statement, that `SELECT`: it
+never writes, deletes, opens or commits a transaction.
 A position is only ever read with the account of the B2F session that asks
 for it; nothing in the robot returns one account's position to another.
 
 **`prune_positions(con, now)`** raises `ValueError` when `now` is naive,
 then runs `DELETE FROM robot_positions WHERE received_at <= ?` with the
-cutoff and returns the number of rows deleted. It does not open, commit or
-roll back a transaction.
+cutoff and returns the number of rows deleted. That `DELETE` is the only
+SQL statement it executes: it does not open, commit or roll back a
+transaction.
 
 ## Worker changes
 
@@ -125,8 +132,10 @@ roll back a transaction.
 `Robot` keeps an in-memory time of the next prune, unset when the object
 is created. `run_once` begins, before anything in slice 1:
 
-1. Read the clock. If no prune has committed on this object yet, or the
-   clock is at or after the next prune time, prune:
+1. Read the clock. A prune is due when no prune has committed on this
+   object yet, when the clock is at or after the next prune time, or when
+   the clock is more than `PRUNE_INTERVAL` before the next prune time
+   (it has moved back past the last prune). When due, prune:
    1. `fault("prune.before")` (no transaction open);
    2. on a new connection from `store._connect()`: `BEGIN IMMEDIATE`, read
       the clock (`now`), `prune_positions(con, now)` (looked up as a module
@@ -141,8 +150,11 @@ is created. `run_once` begins, before anything in slice 1:
 
 So a new `Robot` prunes on its first call, and a long-running one prunes
 at most once an hour by its clock. `sqlite3.Error` is raised as
-`StoreUnavailable`. A crash inside the prune transaction rolls it back and
-leaves the next prune time as it was, so the next call prunes again.
+`StoreUnavailable`. A crash at `prune.before` or inside the prune
+transaction leaves the next prune time as it was, so the next call on the
+same object prunes again; a crash at `prune.after` comes after the next
+prune time is set, so the same object does not prune again within the
+interval.
 
 | New fault point | When |
 | --- | --- |
@@ -157,7 +169,7 @@ Changes to the slice 1 dispatch, in [the slice 1 rule table](INQUIRY-ROBOT-SLICE
 | Order | Slice 1 | Slice 2 |
 | --- | --- | --- |
 | 5 | neither `INQUIRY` nor `node.service_address` is in `addresses` | none of `QTH`, `INQUIRY` and `node.service_address` is in `addresses` |
-| 6 | more than `requests_per_hour` requests | the same, but not checked when `addresses` is exactly `QTH`, and rows whose `addresses` is exactly `QTH` are not counted |
+| 6 | more than `requests_per_hour` requests | for a message whose `addresses` is not exactly `QTH`: the same, counting only rows whose `addresses` is not exactly `QTH`. For a message whose `addresses` is exactly `QTH`: more than `QTH_PER_HOUR` rows of the account whose `addresses` is exactly `QTH`, in the slice 1 rolling window (this row included). Either way the result is `ignored`, `limited`: no reply, no position |
 | 8 | a message-level error in either layer, invalid limit reached | a message-level error in any of the three layers, invalid limit reached |
 | 9 | a message-level error in either layer | a message-level error in any of the three layers; the position of a valid `QTH` layer is written as in rule 10 |
 | 10 | items, message-level replies | items, message-level replies, and the position write below |
@@ -167,7 +179,10 @@ ignored (loop, block, `undelivered_max`) stores nothing and gets nothing.
 
 **Limits for `QTH` mail.** A message whose `addresses` is exactly `QTH`
 neither counts toward `requests_per_hour` nor is stopped by it, so
-frequent position reports cannot use up the hourly limit for requests. A
+frequent position reports cannot use up the hourly limit for requests.
+Such messages have their own fixed cap of `QTH_PER_HOUR` (60) per account
+in a rolling hour, with no configuration key; the 61st is `ignored`,
+`limited`. A
 message to `QTH` and another robot address counts and is checked as in
 slice 1. A valid report sends nothing, so it does not touch
 `messages_per_day` or `bytes_per_day`. An invalid report makes the message
@@ -186,7 +201,11 @@ writes happen only in rules 9 and 10.
    message-level error whose reason is `str(exc)`: `body too large`,
    `invalid body`, `duplicate key`, `invalid date` (including a missing
    `DATE`), `coordinates must be paired`, `invalid coordinate`, `invalid
-   speed`, `invalid course`, `comment too long`.
+   speed`, `invalid course`, `comment too long`. A `PositionReportError`
+   whose text is anything else is reported as `invalid body`, and its text
+   is used nowhere (reply or log). The parser is called as
+   `inquiry.parse_position_report`, looked up at call time, so tests can
+   patch `federated_cms.inquiry.parse_position_report`.
 3. A parsed report whose `date` is later than the message's `received_at`
    plus `POSITION_FUTURE_LIMIT` is the message-level error
    `date in the future`. Exactly 60 minutes later is accepted. This check
@@ -195,35 +214,48 @@ writes happen only in rules 9 and 10.
 4. Otherwise the report is valid. It has a position when `latitude` is not
    `None` (the parser pairs the two coordinates).
 
-**Report lines in the native layer.** When both `QTH` and the service
-address are in `addresses`, the native layer blanks report lines in the
-decoded body before calling `parse_commands`:
+**Report lines in the other layers.** When `QTH` is in `addresses`, the
+`INQUIRY` layer and the native layer each read the decoded body with
+report lines blanked:
 
-1. The body is split into lines at `\r\n`, `\r` and `\n`, as
-   `parse_position_report` splits it (`\r\n` is one line end). Line ends
-   are kept.
+1. The body is split into lines only where `parse_position_report` splits
+   it: at `\r\n`, `\r` and `\n` (the `_LINES` pattern of `inquiry.py`;
+   `\r\n` is one line end). Other characters that `str.splitlines()`
+   treats as line ends, such as U+0085, U+2028 and form feed, are part of
+   the line. Line ends are kept.
 2. A line is a report line when it contains `:` and the text before its
-   first `:`, after `str.strip()` and with only the ASCII letters `a` to `z`
-   upper-cased, is `DATE`, `LATITUDE`, `LONGITUDE`, `SPEED`, `COURSE` or
-   `COMMENT`. This is how `parse_position_report` matches keys. The value
-   does not matter and may be empty. On the first line a leading U+FEFF is
-   ignored for this check.
+   first `:`, trimmed with `str.strip()` (any Unicode white space, as
+   `parse_position_report` trims keys, so a leading U+00A0 goes) and with
+   only the ASCII letters `a` to `z` upper-cased (so `ſ` and `ı` stay as
+   they are), is `DATE`, `LATITUDE`, `LONGITUDE`, `SPEED`, `COURSE` or
+   `COMMENT`. The value does not matter and may be empty. On the first
+   line a leading U+FEFF is ignored for this check, as the parser removes
+   it.
 3. Each report line is replaced by the empty string (a leading U+FEFF with
-   it); its line end stays, so every other line keeps its number in the
-   rejected-lines reply.
-4. `parse_commands` reads the result as in slice 1: the quoted-original
-   separator, the size limits and the rejected lines.
-5. When at least one line was blanked and the result has no items and no
-   rejected lines, the native layer gives nothing: no `HELP` item and no
-   reply. With nothing blanked, an empty native request still gets `HELP`.
+   it) up to its line end, which stays. So `DATE: x\u0085HELP` is blanked
+   whole, and every other line keeps its number in a rejected-lines reply.
+4. The layer's parser reads the result as in slice 1: `parse_inquiry` with
+   the message subject, or `parse_commands` (quoted-original separator,
+   size limits, rejected lines).
+5. When at least one line was blanked: a native result with no items and
+   no rejected lines gives nothing (no `HELP` item, no reply), and an
+   `INQUIRY` result of `InquiryError("empty request")` gives nothing (no
+   reply, not a message-level error). With nothing blanked, slice 1
+   applies: an empty native request gets `HELP`, and an empty `INQUIRY`
+   request is an error.
 
 Lines are blanked whether or not the report is valid. `DATE` with no
-colon, `COMMENTS: x`, `X-DATE: x` and `LATıTUDE: x` (a non-ASCII letter)
-are not report lines and are read as commands. An undecodable body is
-still the native error `invalid body`. Mail to the service address
-without `QTH` is read as in slice 1, so report lines there are `unknown
-command`. The `INQUIRY` layer reads the whole body as in slice 1, so in a
-message to `QTH` and `INQUIRY` the subject must still be `REQUEST`.
+colon is not a report line; `DATE :x` is. The configuration may name a
+service `DATE`, `SPEED`, `COURSE` or `COMMENT` (the verb rule allows
+them): in a message also sent to `QTH`, `DATE` or `DATE 1` is still that
+command, while `DATE: x` and `DATE :x` are report lines. `COMMENTS: x`,
+`X-DATE: x`, `D ATE: 1`, `ſPEED: 1` and `LATıTUDE: x` are not report
+lines; the last two are rejected by `parse_commands` as `invalid
+characters`. An undecodable body is still the error `invalid body` in
+each layer. Mail without `QTH` is read as in slice 1, so report lines
+there are `unknown command` (native) or `invalid item` (`INQUIRY`). A
+message to `QTH` and `INQUIRY` still needs the subject `REQUEST`; any
+other subject is the `INQUIRY` error `invalid subject`.
 
 **The position write**, inside the dispatch transaction in rules 9 and 10
 when the `QTH` layer is valid and has a position. With `now` the clock read
@@ -245,7 +277,7 @@ WHERE robot_positions.received_at <= ?           -- the cutoff
 ```
 
   One changed row is outcome `stored`; none is outcome `older`.
-  The row-value comparison needs SQLite 3.15 or later.
+  The upsert needs SQLite 3.24 or later (row values need 3.15).
 
 So the stored row is the report with the latest `DATE`; between equal
 `DATE`s, the one received later; between those, the larger MID. The result
@@ -336,7 +368,12 @@ Made for this contract on 2026-12-01, against INQUIRY-ROBOT.md:
    or state changes and the schema change is one new table.
 2. **Retention is fixed at 90 days after `received_at`**, with no
    configuration key; `robot.position_retention_days` is refused as an
-   unknown key like any other. A sysop cannot keep personal data longer.
+   unknown key like any other. This applies to `robot_positions` only.
+   The raw inbound `QTH` message, which holds the same coordinates, stays
+   in `shared_lab_mailbox_messages` until the slice 7 janitor removes it
+   (tracked in `STALE.md`). Rows are deleted only while a `Robot` runs:
+   with the worker stopped, expired rows stay on disk, although
+   `position_for` no longer returns them.
 3. **Expiry is enforced on read and by deletion.** `position_for` returns
    `None` from exactly 90 days, whether or not the row has been pruned yet.
 4. **Pruning runs from `run_once`**: on the first call of each `Robot`
@@ -353,6 +390,9 @@ Made for this contract on 2026-12-01, against INQUIRY-ROBOT.md:
    lead). Without it, one report from a wrong
    clock would hold back every correct report for 90 days without a
    reply. Old dates are accepted; retention counts from `received_at`.
+   Within the tolerance a clock-ahead report still wins: later reports
+   with an earlier `DATE` are outcome `older` and get no reply, until a
+   report with a later `DATE` arrives.
 7. **Missing `DATE`** is the parser's `invalid date` and gets the error
    reply.
 8. **A report already past retention when dispatched** (the worker was
@@ -362,14 +402,14 @@ Made for this contract on 2026-12-01, against INQUIRY-ROBOT.md:
    reply keeps the first copy (same MID, `OR IGNORE`). A resent report
    under a new MID is a new request.
 10. **A message to `QTH` and other robot addresses** is read by every layer
-    it names. The native layer skips report lines when `QTH` is also
-    named, and gives no `HELP` reply when only report lines were there;
-    the `INQUIRY` layer reads the whole body. An error in any layer makes
+    it names. The native and `INQUIRY` layers skip report lines when `QTH`
+    is also named, and give no reply when only report lines were there. An error in any layer makes
     the message `parse_error`, counted once; the other layers still run,
     and a valid position is still written.
 11. **Limits** (decided by the project lead on 2026-12-01): mail to `QTH`
     alone does not count toward `requests_per_hour` and is not stopped by
-    it, so frequent position reports cannot starve later requests. An
+    it, so frequent position reports cannot starve later requests. A fixed
+    cap of 60 such messages per account per rolling hour bounds a flood. An
     invalid report counts toward `invalid_per_day`, and its error reply
     toward `messages_per_day` and `bytes_per_day`, like other error
     replies. `undelivered_max` (rule 7) still drops reports.
@@ -389,6 +429,8 @@ Made for this contract on 2026-12-01, against INQUIRY-ROBOT.md:
     section 8 does not show.
 18. **`reported_at` is written with a four-digit year**, so text order
     stays time order for `DATE` years before 1000.
+19. **An unexpected parser reason is reported as `invalid body`**, so text
+    from a future parser change can never reach a reply or a log.
 
 ## Open questions
 
