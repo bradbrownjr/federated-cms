@@ -471,8 +471,10 @@ class ReportLineTests(unittest.TestCase):
             "Line 9: X-DATE: 1 (unknown command)",
             "Line 10: LAT?TUDE: 1 (invalid characters)",
             "Line 11: D ATE: 1 (unknown command)"))
-        self.assertEqual([subject_of(raw) for _, raw in out[1:]], ["FCMS - HELP"])
-        self.assertEqual([row[3] for row in positions(self.env)], ["LINES1"])
+        # The empty COURSE makes the report itself invalid; the line is still skipped.
+        self.assertEqual([subject_of(raw) for _, raw in out[1:]],
+                         ["QTH - position report: invalid course", "FCMS - HELP"])
+        self.assertEqual(positions(self.env), [])
 
     def test_bare_line_ends_keep_numbers(self):
         self.env.deliver(native("LINES2", "DATE: 2026/11/25 04:30\rNOPE\nLATITUDE: 11-30.0000N\r\n"
