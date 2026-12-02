@@ -157,15 +157,24 @@ Changes to the slice 1 dispatch, in [the slice 1 rule table](INQUIRY-ROBOT-SLICE
 | Order | Slice 1 | Slice 2 |
 | --- | --- | --- |
 | 5 | neither `INQUIRY` nor `node.service_address` is in `addresses` | none of `QTH`, `INQUIRY` and `node.service_address` is in `addresses` |
+| 6 | more than `requests_per_hour` requests | the same, but not checked when `addresses` is exactly `QTH`, and rows whose `addresses` is exactly `QTH` are not counted |
 | 8 | a message-level error in either layer, invalid limit reached | a message-level error in any of the three layers, invalid limit reached |
 | 9 | a message-level error in either layer | a message-level error in any of the three layers; the position of a valid `QTH` layer is written as in rule 10 |
 | 10 | items, message-level replies | items, message-level replies, and the position write below |
 
-Rules 0 to 4, 6 and 7 apply to `QTH` mail unchanged, so a report that is
-ignored (loop, block, limit) stores nothing and gets nothing. A `QTH`
-message is a request: it counts toward `requests_per_hour` and, when
-invalid, toward `invalid_per_day`. Position writes happen only in rules 9
-and 10.
+Rules 0 to 4 and 7 apply to `QTH` mail unchanged, so a report that is
+ignored (loop, block, `undelivered_max`) stores nothing and gets nothing.
+
+**Limits for `QTH` mail.** A message whose `addresses` is exactly `QTH`
+neither counts toward `requests_per_hour` nor is stopped by it, so
+frequent position reports cannot use up the hourly limit for requests. A
+message to `QTH` and another robot address counts and is checked as in
+slice 1. A valid report sends nothing, so it does not touch
+`messages_per_day` or `bytes_per_day`. An invalid report makes the message
+`parse_error`, so it counts toward `invalid_per_day` (rule 8), and its
+error reply counts toward `messages_per_day` and `bytes_per_day` and is
+dropped when it does not fit, like any message-level reply. Position
+writes happen only in rules 9 and 10.
 
 **The `QTH` layer**, read before the transaction when `QTH` is in
 `addresses`, before the `INQUIRY` and native layers:
@@ -186,11 +195,35 @@ and 10.
 4. Otherwise the report is valid. It has a position when `latitude` is not
    `None` (the parser pairs the two coordinates).
 
-Each layer reads the same body on its own, as in slice 1: in a message to
-`QTH` and the service address, the report lines are also read as commands
-(and come back as `unknown command` lines in the native rejected-lines
-reply), and in a message to `QTH` and `INQUIRY` the subject must still be
-`REQUEST`.
+**Report lines in the native layer.** When both `QTH` and the service
+address are in `addresses`, the native layer blanks report lines in the
+decoded body before calling `parse_commands`:
+
+1. The body is split into lines at `\r\n`, `\r` and `\n`, as
+   `parse_position_report` splits it (`\r\n` is one line end). Line ends
+   are kept.
+2. A line is a report line when it contains `:` and the text before its
+   first `:`, after `str.strip()` and with only the ASCII letters `a` to `z`
+   upper-cased, is `DATE`, `LATITUDE`, `LONGITUDE`, `SPEED`, `COURSE` or
+   `COMMENT`. This is how `parse_position_report` matches keys. The value
+   does not matter and may be empty. On the first line a leading U+FEFF is
+   ignored for this check.
+3. Each report line is replaced by the empty string (a leading U+FEFF with
+   it); its line end stays, so every other line keeps its number in the
+   rejected-lines reply.
+4. `parse_commands` reads the result as in slice 1: the quoted-original
+   separator, the size limits and the rejected lines.
+5. When at least one line was blanked and the result has no items and no
+   rejected lines, the native layer gives nothing: no `HELP` item and no
+   reply. With nothing blanked, an empty native request still gets `HELP`.
+
+Lines are blanked whether or not the report is valid. `DATE` with no
+colon, `COMMENTS: x`, `X-DATE: x` and `LATıTUDE: x` (a non-ASCII letter)
+are not report lines and are read as commands. An undecodable body is
+still the native error `invalid body`. Mail to the service address
+without `QTH` is read as in slice 1, so report lines there are `unknown
+command`. The `INQUIRY` layer reads the whole body as in slice 1, so in a
+message to `QTH` and `INQUIRY` the subject must still be `REQUEST`.
 
 **The position write**, inside the dispatch transaction in rules 9 and 10
 when the `QTH` layer is valid and has a position. With `now` the clock read
@@ -291,9 +324,8 @@ address. Record how Express shows that reply.
 Reading positions for `WX` and `ALERTS` with no place given, and the use
 of `X-Location` for the message that carries it (5); the general janitor,
 its batching and the other retention rules, position counters and
-`status` (7); reading a combined message (position report and commands in
-one body) without echoing the report lines as `unknown command`; the
-"could not process your message" reply after 3 failed attempts.
+`status` (7); the "could not process your message" reply after 3 failed
+attempts.
 
 ## Decisions
 
@@ -317,7 +349,8 @@ Made for this contract on 2026-12-01, against INQUIRY-ROBOT.md:
    retention); the tiebreakers make the result independent of dispatch
    order after a crash or lease takeover.
 6. **`DATE` in the future**: more than 60 minutes after `received_at` is
-   the error `date in the future`. Without it, one report from a wrong
+   the error `date in the future` (tolerance confirmed by the project
+   lead). Without it, one report from a wrong
    clock would hold back every correct report for 90 days without a
    reply. Old dates are accepted; retention counts from `received_at`.
 7. **Missing `DATE`** is the parser's `invalid date` and gets the error
@@ -329,14 +362,17 @@ Made for this contract on 2026-12-01, against INQUIRY-ROBOT.md:
    reply keeps the first copy (same MID, `OR IGNORE`). A resent report
    under a new MID is a new request.
 10. **A message to `QTH` and other robot addresses** is read by every layer
-    it names, each on the whole body, as slice 1 does for `INQUIRY` and the
-    service address. An error in any layer makes the message
-    `parse_error`, counted once; the other layers still run, and a valid
-    position is still written.
-11. **Limits**: `QTH` mail counts toward `requests_per_hour`; an invalid
-    report counts toward `invalid_per_day`; the error reply counts toward
-    `messages_per_day` and `bytes_per_day` and is dropped when it does not
-    fit. Rules 6 and 7 also drop valid reports.
+    it names. The native layer skips report lines when `QTH` is also
+    named, and gives no `HELP` reply when only report lines were there;
+    the `INQUIRY` layer reads the whole body. An error in any layer makes
+    the message `parse_error`, counted once; the other layers still run,
+    and a valid position is still written.
+11. **Limits** (decided by the project lead on 2026-12-01): mail to `QTH`
+    alone does not count toward `requests_per_hour` and is not stopped by
+    it, so frequent position reports cannot starve later requests. An
+    invalid report counts toward `invalid_per_day`, and its error reply
+    toward `messages_per_day` and `bytes_per_day`, like other error
+    replies. `undelivered_max` (rule 7) still drops reports.
 12. **The `QTH` error reply is part 4 of `seq` 0**, so the slice 1 reply
     MIDs (parts 1 to 3) do not change. Its last line points to the service
     address, like `INQUIRY_TAKES`.
@@ -356,13 +392,4 @@ Made for this contract on 2026-12-01, against INQUIRY-ROBOT.md:
 
 ## Open questions
 
-1. Should `QTH` mail count toward `requests_per_hour`? A station sending
-   reports more often than every six minutes uses up the hourly limit for
-   its requests, and later reports are dropped without a reply.
-2. Should a message to `QTH` and the service address skip report lines
-   (`DATE:`, `LATITUDE:` and so on) when reading commands, so that a
-   combined message does not get a "lines not understood" reply? The
-   design's ordering note (section 3, step 4) suggests combined messages;
-   no client is known to send one.
-3. Is 60 minutes the right tolerance for a `DATE` ahead of the node's
-   clock?
+None.

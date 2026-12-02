@@ -386,21 +386,29 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual([row[3] for row in positions(self.env)], ["BOTH2"])
         self.assertEqual(self.env.inbox("BOTH2")["reason"], "parse_error")
 
-    def test_qth_and_service_address_read_the_same_body(self):
+    def test_qth_and_service_address_skip_report_lines(self):
         self.env.deliver(native("BOTH3", report() + "HELP\r\n", to=("QTH", "FCMS")))
         self.assertEqual(self.env.inbox("BOTH3")["addresses"], "FCMS,QTH")
         self.env.run()
         self.assertEqual([row[3] for row in positions(self.env)], ["BOTH3"])
         out = self.env.outbox()
+        self.assertEqual(out, [(reply_mid(SALT, "N0CALL", "BOTH3", 1, 1), expected_raw(
+            reply_mid(SALT, "N0CALL", "BOTH3", 1, 1), "FCMS - HELP", body_text(*HELP_LINES)))])
+        self.assertEqual((self.env.inbox("BOTH3")["state"], self.env.inbox("BOTH3")["reason"]), ("done", None))
+
+    def test_service_address_alone_reads_report_lines_as_commands(self):
+        self.env.deliver(native("FCMS1", report() + "HELP\r\n"))
+        self.env.run()
+        self.assertEqual(positions(self.env), [])
+        out = self.env.outbox()
         self.assertEqual([subject_of(raw) for _, raw in out], ["FCMS - lines not understood", "FCMS - HELP"])
-        self.assertEqual(out[0], (reply_mid(SALT, "N0CALL", "BOTH3", 0, 3), expected_raw(
-            reply_mid(SALT, "N0CALL", "BOTH3", 0, 3), "FCMS - lines not understood", body_text(
+        self.assertEqual(out[0], (reply_mid(SALT, "N0CALL", "FCMS1", 0, 3), expected_raw(
+            reply_mid(SALT, "N0CALL", "FCMS1", 0, 3), "FCMS - lines not understood", body_text(
                 "These lines were not understood:",
                 "Line 1: DATE: 2026/11/25 04:30 (unknown command)",
                 "Line 2: LATITUDE: 11-30.0000N (unknown command)",
                 "Line 3: LONGITUDE: 022-15.0000W (unknown command)",
                 "", *HELP_LINES))))
-        self.assertEqual((self.env.inbox("BOTH3")["state"], self.env.inbox("BOTH3")["reason"]), ("done", None))
 
     def test_three_layers_part_order(self):
         self.env.deliver(native("ALL1", "HELP\r\n", subject="NOPE", to=("FCMS", "QTH", "INQUIRY")))
@@ -427,6 +435,103 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual((self.env.inbox("OLD2")["state"], self.env.inbox("OLD2")["reason"]), ("done", None))
         self.assertEqual([row[3] for row in positions(self.env)], ["OLD2"])
         self.assertEqual(self.env.outbox(), [])
+
+
+class ReportLineTests(unittest.TestCase):
+    """The native layer skips report lines when QTH is also addressed."""
+
+    def setUp(self):
+        self.env = env_with(self, "[limits]\ninvalid_per_day = 100\nrequests_per_hour = 100")
+
+    def rejected_reply(self, mid, *lines):
+        rmid = reply_mid(SALT, "N0CALL", mid, 0, 3)
+        return (rmid, expected_raw(rmid, "FCMS - lines not understood",
+                                   body_text("These lines were not understood:", *lines, "", *HELP_LINES)))
+
+    def test_which_lines_are_report_lines(self):
+        body = ("\ufeff date : 2026/11/25 04:30\r\n"     # 1 skipped: BOM, spaces, lower case
+                "Latitude:11-30.0000N\r\n"                 # 2 skipped
+                "LONGITUDE: 022-15.0000W\r\n"              # 3 skipped
+                "\tSPEED : 3\r\n"                          # 4 skipped: tab and space around the key
+                "COURSE:\r\n"                              # 5 skipped: empty value
+                "comment: one: two\r\n"                    # 6 skipped
+                "DATE\r\n"                                 # 7 no colon
+                "COMMENTS: x\r\n"                          # 8 not a key
+                "X-DATE: 1\r\n"                            # 9 not a key
+                "LAT\u0131TUDE: 1\r\n"                     # 10 dotless i is not folded
+                "D ATE: 1\r\n"                             # 11 not a key
+                "HELP\r\n")                                # 12
+        self.env.deliver(native("LINES1", body, to=("QTH", "FCMS")))
+        self.env.run()
+        out = self.env.outbox()
+        self.assertEqual(out[0], self.rejected_reply(
+            "LINES1",
+            "Line 7: DATE (unknown command)",
+            "Line 8: COMMENTS: x (unknown command)",
+            "Line 9: X-DATE: 1 (unknown command)",
+            "Line 10: LAT?TUDE: 1 (invalid characters)",
+            "Line 11: D ATE: 1 (unknown command)"))
+        self.assertEqual([subject_of(raw) for _, raw in out[1:]], ["FCMS - HELP"])
+        self.assertEqual([row[3] for row in positions(self.env)], ["LINES1"])
+
+    def test_bare_line_ends_keep_numbers(self):
+        self.env.deliver(native("LINES2", "DATE: 2026/11/25 04:30\rNOPE\nLATITUDE: 11-30.0000N\r\n"
+                                "LONGITUDE: 022-15.0000W\nBAD\r", to=("QTH", "FCMS")))
+        self.env.run()
+        self.assertEqual(self.env.outbox(), [self.rejected_reply(
+            "LINES2", "Line 2: NOPE (unknown command)", "Line 5: BAD (unknown command)")])
+        self.assertEqual([row[3] for row in positions(self.env)], ["LINES2"])
+
+    def test_only_report_lines_give_no_native_reply(self):
+        self.env.deliver(native("ONLY1", report("2026/11/25 04:30", LAT_A, LON_A, "SPEED: 4", "COMMENT: hi"),
+                                to=("QTH", "FCMS")))
+        self.env.run()
+        self.assertEqual(self.env.outbox(), [])
+        self.assertEqual(self.env.items(), [])
+        self.assertEqual((self.env.inbox("ONLY1")["state"], self.env.inbox("ONLY1")["reason"]), ("done", None))
+        self.assertEqual([row[3] for row in positions(self.env)], ["ONLY1"])
+
+    def test_invalid_report_lines_are_skipped_too(self):
+        self.env.deliver(native("ONLY2", report(lon=None) + "\r\n\r\n", to=("QTH", "FCMS")))
+        self.env.run()
+        self.assertEqual(self.env.outbox(), [(reply_mid(SALT, "N0CALL", "ONLY2", 0, 4),
+                                              qth_error_raw("ONLY2", "coordinates must be paired"))])
+        self.assertEqual(self.env.items(), [])
+
+    def test_empty_body_still_gets_help(self):
+        self.env.deliver(native("EMPTY1", "", to=("QTH", "FCMS")))
+        self.env.run()
+        self.assertEqual([subject_of(raw) for _, raw in self.env.outbox()],
+                         ["QTH - position report: invalid date", "FCMS - HELP"])
+
+    def test_only_comments_and_blank_lines_still_get_help(self):
+        self.env.deliver(native("EMPTY2", "\r\n; note\r\n", to=("QTH", "FCMS")))
+        self.env.run()
+        self.assertEqual([subject_of(raw) for _, raw in self.env.outbox()],
+                         ["QTH - position report: invalid date", "FCMS - HELP"])
+
+    def test_quoted_original_still_ends_the_commands(self):
+        body = (report() + "HELP\r\n----- Message from FCMS sent 2026/11/25 04:00 -----\r\nNOPE\r\n")
+        self.env.deliver(native("QUOTE1", body, to=("QTH", "FCMS")))
+        self.env.run()
+        self.assertEqual([subject_of(raw) for _, raw in self.env.outbox()],
+                         ["FCMS - HELP"])
+        self.assertEqual([row[3] for row in positions(self.env)], ["QUOTE1"])
+
+    def test_undecodable_body_in_both_layers(self):
+        self.env.deliver(native("UNDEC1", b"DATE: 2026/11/25 04:30\r\n\x81\x8d\r\n", to=("QTH", "FCMS")))
+        self.env.run()
+        self.assertEqual([subject_of(raw) for _, raw in self.env.outbox()],
+                         ["FCMS - message: invalid body", "QTH - position report: invalid body"])
+
+    def test_inquiry_layer_reads_the_whole_body(self):
+        self.env.deliver(qth("INQ1", report() + "LIST\r\n", subject="REQUEST", to=("QTH", "INQUIRY")))
+        self.env.run()
+        out = self.env.outbox()
+        self.assertEqual([subject_of(raw) for _, raw in out],
+                         ["INQUIRY - REQUEST: lines not understood", "INQUIRY: LIST"])
+        self.assertIn(b"Line 1: DATE: 2026/11/25 04:30 (invalid item)", out[0][1])
+        self.assertEqual([row[3] for row in positions(self.env)], ["INQ1"])
 
 
 # ---------------------------------------------------------------------------
@@ -911,14 +1016,49 @@ class PruneTests(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 class LimitTests(unittest.TestCase):
-    def test_reports_count_toward_requests_per_hour(self):
+    def test_reports_do_not_count_toward_requests_per_hour(self):
         env = env_with(self, "[limits]\nrequests_per_hour = 2")
-        for minute in range(3):
-            env.deliver(qth(f"HOUR{minute}", report(f"2026/11/25 04:3{minute}")))
+        for minute in range(5):
+            env.deliver(qth(f"HOUR{minute}", report(f"2026/11/25 04:2{minute}")))
             env.clock.advance(60)
+        env.deliver(qth("HOURBAD", report(lon=None)))  # an invalid report does not count either
         env.run()
-        self.assertEqual((env.inbox("HOUR2")["state"], env.inbox("HOUR2")["reason"]), ("ignored", "limited"))
-        self.assertEqual([row[3] for row in positions(env)], ["HOUR1"])
+        self.assertEqual([env.inbox(f"HOUR{n}")["state"] for n in range(5)], ["done"] * 5)
+        self.assertEqual([row[3] for row in positions(env)], ["HOUR4"])
+        for number in range(3):
+            env.deliver(native(f"REQ{number}", "HELP"))
+        env.run()
+        self.assertEqual([(env.inbox(f"REQ{n}")["state"], env.inbox(f"REQ{n}")["reason"]) for n in range(3)],
+                         [("done", None), ("done", None), ("ignored", "limited")])
+
+    def test_reports_are_not_stopped_by_requests_per_hour(self):
+        env = env_with(self, "[limits]\nrequests_per_hour = 1")
+        env.deliver(native("REQ0", "HELP"))
+        env.deliver(native("REQ1", "HELP"))
+        env.deliver(qth("HOUR0", report("2026/11/25 04:20")))
+        env.deliver(qth("HOURBAD", report(lon=None)))
+        env.run()
+        self.assertEqual(env.inbox("REQ1")["reason"], "limited")
+        self.assertEqual((env.inbox("HOUR0")["state"], env.inbox("HOUR0")["reason"]), ("done", None))
+        self.assertEqual([row[3] for row in positions(env)], ["HOUR0"])
+        self.assertEqual((env.inbox("HOURBAD")["state"], env.inbox("HOURBAD")["reason"]), ("done", "parse_error"))
+        self.assertEqual([subject_of(raw) for _, raw in env.outbox()],
+                         ["QTH - position report: coordinates must be paired", "FCMS - HELP"])
+
+    def test_report_with_another_address_counts(self):
+        env = env_with(self, "[limits]\nrequests_per_hour = 1")
+        env.deliver(native("REQ0", "HELP"))
+        env.deliver(native("BOTH0", report("2026/11/25 04:20"), to=("QTH", "FCMS")))
+        env.deliver(qth("BOTH1", report("2026/11/25 04:21"), subject="REQUEST", to=("QTH", "INQUIRY")))
+        env.run()
+        self.assertEqual(env.inbox("BOTH0")["reason"], "limited")
+        self.assertEqual(env.inbox("BOTH1")["reason"], "limited")
+        self.assertEqual(positions(env), [])
+        env.clock.advance(3600)
+        env.deliver(native("BOTH2", report("2026/11/25 04:22"), to=("QTH", "FCMS")))
+        env.run()
+        self.assertEqual(env.inbox("BOTH2")["state"], "done")
+        self.assertEqual([row[3] for row in positions(env)], ["BOTH2"])
 
     def test_invalid_reports_count_toward_invalid_per_day(self):
         env = env_with(self, "[limits]\ninvalid_per_day = 2")
