@@ -41,6 +41,26 @@ class LabSession:
     _token: str = field(repr=False)
 
 
+def initialize_schema(con) -> None:
+    """Create the shared lab mailbox tables if they do not exist.
+
+    The robot calls this too: it reads and writes these tables, and must
+    not depend on a client having connected first.
+    """
+    con.executescript("""
+    CREATE TABLE IF NOT EXISTS shared_lab_mailbox_sessions (
+        account TEXT PRIMARY KEY, token TEXT NOT NULL UNIQUE,
+        lease_until REAL NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS shared_lab_mailbox_messages (
+        account TEXT NOT NULL, mid TEXT NOT NULL,
+        direction TEXT NOT NULL CHECK(direction IN ('in', 'out')),
+        raw BLOB NOT NULL, delivered INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY(account, mid, direction)
+    );
+    """)
+
+
 class LabMailboxService:
     """SQLite-backed mailbox for explicitly scoped lab sessions.
 
@@ -56,18 +76,7 @@ class LabMailboxService:
         self.store.initialize()
         try:
             with self.store._connect() as con:
-                con.executescript("""
-                CREATE TABLE IF NOT EXISTS shared_lab_mailbox_sessions (
-                    account TEXT PRIMARY KEY, token TEXT NOT NULL UNIQUE,
-                    lease_until REAL NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS shared_lab_mailbox_messages (
-                    account TEXT NOT NULL, mid TEXT NOT NULL,
-                    direction TEXT NOT NULL CHECK(direction IN ('in', 'out')),
-                    raw BLOB NOT NULL, delivered INTEGER NOT NULL DEFAULT 0,
-                    PRIMARY KEY(account, mid, direction)
-                );
-                """)
+                initialize_schema(con)
                 _robot.initialize_schema(con)
         except sqlite3.Error as exc:
             raise StoreUnavailable("lab mailbox unavailable") from exc

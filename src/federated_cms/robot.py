@@ -289,8 +289,12 @@ class Robot:
         )
         self._next_prune = None
         self._extract_memo = {}
+        # Imported here: lab_mailbox imports this module.
+        from .lab_mailbox import initialize_schema as initialize_mailbox_schema
+
         try:
             with store._connect() as con:
+                initialize_mailbox_schema(con)
                 initialize_schema(con)
                 rows = con.execute("SELECT id,created_at FROM robot_items "
                                    "WHERE deadline=created_at "
